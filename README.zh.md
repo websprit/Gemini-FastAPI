@@ -8,7 +8,7 @@
 
 将 Gemini 网页端模型封装为兼容 OpenAI API 的 API Server。基于 [HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API) 实现。
 
-**无需 API Key，免费通过 API 调用 Gemini 网页端模型！**
+**使用 Gemini 网页会话访问模型。网关要求独立的调用密钥，管理台使用另一把密钥。**
 
 ## 功能特性
 
@@ -25,36 +25,25 @@
 需要 Python 3.13+、[uv](https://docs.astral.sh/uv/)，以及一个可以使用 [Gemini](https://gemini.google.com/) 的 Google 账号。如需在容器中运行，请参见 [Docker](#docker)。
 
 ```bash
-git clone https://github.com/Nativu5/Gemini-FastAPI.git
-cd Gemini-FastAPI
-uv sync
-```
-
-把 Cookie（[获取方法](#获取-cookie)）填入 `config/config.yaml`：
-
-```yaml
-gemini:
-  clients:
-    - id: "client-a"
-      cookies: "__Secure-1PSID=...; __Secure-1PSIDTS=...; ..."
-```
-
-启动服务，默认监听 `http://localhost:8000`：
-
-```bash
+uv sync --locked
 uv run python run.py
 ```
 
-模型名称由 Google 返回，不同账号看到的并不相同，所以先列出模型，再选一个发起请求：
+在当前仓库根目录执行以上命令，然后打开 [管理台](http://127.0.0.1:8000/admin)。
+
+1. 用本机首次启动生成的 `.secrets/admin.key` 登录。默认调用密钥位于 `.secrets/api.key`。
+2. 在「账号管理」登记短名（如 `work`）或邮箱（如 `user@example.com`）。邮箱只用作账号 ID。在「导入凭证」中粘贴自己已授权的单行 Cookie 值，或选择包含该值的 `.cookie` 或 `.txt` 文件（最多 64 KiB）。点击「验证并保存」。验证通过后，服务会将凭证保存到 `.secrets/accounts/<账号ID>.cookie`，文件权限为 0600。
+3. 已登记的账号可点击「导入凭证」或「更新凭证」。更新验证失败会保留原文件。也可直接在服务器上放置同名文件，点击「加载并验证」登记。服务约每 30 秒检查已登记的文件，也可点击「重新检查」。服务不会读取浏览器的登录数据库。没有可用账号时，管理台仍可使用，默认就绪检查返回 503。
+4. 在「调用密钥」中为不同使用者分别签发密钥。每把密钥只在创建时显示一次。请勿共享主密钥。
+
+用下面的命令查看模型，并将示例中的模型名称换成实际返回值。
 
 ```bash
-curl http://localhost:8000/v1/models
-```
-
-```bash
-curl http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model": "MODEL_FROM_THE_LIST", "messages": [{"role": "user", "content": "Hello"}]}'
+API_KEY="$(cat .secrets/api.key)"
+curl http://127.0.0.1:8000/v1/models -H "Authorization: Bearer $API_KEY"
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"MODEL_FROM_THE_LIST","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 ### 获取 Cookie
@@ -73,40 +62,18 @@ curl http://localhost:8000/v1/chat/completions \
 
 ## Docker
 
+从当前工作区构建镜像。通过运行环境注入两个不同的随机密钥，每个至少 24 个字符。以下命令只向本机发布端口。容器以 UID 10001 运行，挂载宿主机目录时需授予该用户适当权限。请在受信任的 HTTPS 反向代理后使用管理台，容器内看到的非回环来源不能通过 HTTP 管理。
+
 ```bash
-docker run -p 8000:8000 \
-  -v $(pwd)/data:/app/data \
-  -v $(pwd)/cache:/app/cache \
-  -e CONFIG_SERVER__API_KEY="your-api-key-here" \
-  -e CONFIG_GEMINI__CLIENTS__0__ID="client-a" \
-  -e CONFIG_GEMINI__CLIENTS__0__COOKIES='your-cookie-header' \
-  -e GEMINI_COOKIE_PATH="/app/cache" \
-  ghcr.io/nativu5/gemini-fastapi
+docker build -t gemini-fastapi:local .
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -v gemini-data:/app/data -v gemini-cache:/app/cache \
+  -v gemini-private:/app/.secrets \
+  -e CONFIG_SERVER__API_KEY -e CONFIG_SERVER__ADMIN_KEY \
+  gemini-fastapi:local
 ```
 
-或者使用 Docker Compose：
-
-```yaml
-services:
-  gemini-fastapi:
-    image: ghcr.io/nativu5/gemini-fastapi:latest
-    ports:
-      - "8000:8000"
-    volumes:
-      # - ./config:/app/config      # 取消注释以使用自定义配置文件
-      # - ./certs:/app/certs        # 取消注释以使用自己的证书启用 HTTPS
-      - ./data:/app/data
-      - ./cache:/app/cache
-    environment:
-      - CONFIG_SERVER__API_KEY=${API_KEY}
-      - CONFIG_GEMINI__CLIENTS__0__ID=client-a
-      - CONFIG_GEMINI__CLIENTS__0__COOKIES=${GEMINI_COOKIES}
-      - GEMINI_COOKIE_PATH=/app/cache # 必须与上面的 cache 卷一致
-    restart: on-failure:3
-```
-
-> [!IMPORTANT]
-> 两个卷都要挂载。`/app/data` 保存会话记录和生成的媒体文件。`/app/cache` 保存服务刷新后的 Cookie，这样重建容器后无需重新登录。
+镜像不包含工作区中的配置文件。可按需只读挂载 `/app/config/config.yaml`。保留数据、会话缓存和凭证三个卷。数据库需要对应的 `storage.key` 才能重开。对外部署时请使用可信代理，避免记录包含令牌的查询字符串。详见 [部署与升级](CONFIG.zh.md)。
 
 ## API 接口
 
@@ -118,10 +85,10 @@ services:
 | `GET /v1beta/models`、`GET /v1beta/models/{model}` | Gemini 原生的模型列表。 |
 | `POST /v1beta/models/{model}:generateContent` | Gemini 原生的生成接口。 |
 | `POST /v1beta/models/{model}:streamGenerateContent` | Gemini 原生的流式生成接口。 |
-| `GET /health` | 就绪检查：存储状态和每个账号的状态。 |
+| `GET /health` | 仅返回就绪标志。详细信息见管理台。 |
 | `GET /media/{filename}` | 生成的图片和媒体文件。响应中的链接带有签名令牌。 |
 
-设置了 `server.api_key` 时，请通过 `Authorization: Bearer <key>` 传入。Gemini 原生接口还接受 `x-goog-api-key` 请求头和 `key` 查询参数。发往 `/v1/models…` 的请求如果用这两种方式之一传 Key，会按 `/v1beta/models…` 由原生接口处理，因为 Google 的 SDK 在没有另行设置时就把请求发到这里。未设置 Key 时，任何能访问到服务的人都可以调用 API 和打开媒体链接。
+所有模型和生成接口都要求调用密钥。优先使用 `Authorization: Bearer <key>` 或 Gemini 的 `x-goog-api-key`。为兼容 SDK 仍接受 Gemini 的 `key` 查询参数。以 Google 方式传入密钥的 `/v1/models…` 请求会由原生接口处理。媒体链接包含短期签名，持有链接即可访问，撤销相应调用密钥后链接也会失效。
 
 ### 兼容性
 

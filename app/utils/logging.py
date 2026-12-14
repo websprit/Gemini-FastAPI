@@ -1,14 +1,25 @@
 import inspect
 import logging
+import re
 import sys
 from typing import Literal
 
 from loguru import logger
 
 
+def _redact(text: str) -> str:
+    text = re.sub(r"(?i)([?&](?:key|token|access_token)=)[^&\s]+", r"\1[redacted]", text)
+    return re.sub(
+        r"(?i)((?:authorization|cookie|x-goog-api-key)\s*:\s*|__Secure-[^= ]+=).*",
+        r"\1[redacted]",
+        text,
+    )
+
+
 def setup_logging(level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]) -> None:
     """Send all logging, the standard library's included, to one loguru sink on stderr."""
     logger.remove()
+    logger.configure(patcher=lambda record: record.update(message=_redact(record["message"])))
 
     logger.add(
         sys.stderr,
@@ -16,7 +27,7 @@ def setup_logging(level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"
         colorize=True,
         backtrace=True,
         diagnose=False,  # would print local values, cookies among them
-        enqueue=True,
+        enqueue=False,
     )
 
     _setup_logging_intercept()

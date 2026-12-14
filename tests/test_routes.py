@@ -10,8 +10,7 @@ from conftest import MODEL, reply
 from gemini_webapi.exceptions import ModelInvalidError
 from gemini_webapi.types import GeneratedVideo, WebImage
 
-from app.models.models import ModelData
-from app.server import chat, gemini, media
+from app.server import gemini, media
 from app.utils import g_config
 from app.utils.config import GeminiGemPolicyMode
 
@@ -609,7 +608,7 @@ def test_openai_routes_report_an_error_in_the_envelope_openai_clients_read(api, 
     assert failed.status_code == 502
     assert failed.json() == {
         "error": {
-            "message": "upstream refused",
+            "message": "Upstream request failed",
             "type": "server_error",
             "param": None,
             "code": None,
@@ -626,7 +625,7 @@ def test_the_native_route_reports_an_error_in_googles_envelope(api):
     api.upstream.replies.append(RuntimeError("upstream refused"))
     failed = api.post(f"/v1beta/models/{MODEL}:generateContent", json={"contents": USER_TURN})
     assert failed.json() == {
-        "error": {"code": 502, "message": "upstream refused", "status": "INTERNAL"}
+        "error": {"code": 502, "message": "Upstream request failed", "status": "INTERNAL"}
     }
 
 
@@ -715,9 +714,6 @@ def test_google_sdks_reach_the_native_api_on_v1_where_openai_clients_keep_theirs
 ):
     """Google's SDKs call /v1 unless told otherwise; they send the key the way Google takes it,
     and OpenAI clients as a bearer token."""
-    monkeypatch.setattr(
-        chat, "_AVAILABLE_MODELS_CACHE", [ModelData(id=MODEL, created=0, owned_by="google")]
-    )
     models = locked.get(f"/v1/models{query}", headers=headers).json()
     assert [model["name"] for model in models["models"]] == [f"models/{MODEL}"]
     assert [model["id"] for model in locked.get("/v1/models", headers=AUTH).json()["data"]] == [
@@ -743,7 +739,11 @@ def test_google_sdks_get_errors_on_v1_in_googles_envelope(locked, monkeypatch):
 
     monkeypatch.setattr(gemini, "_validate_gemini_request", broken)
     failed = locked.post(url, json={"contents": USER_TURN}, headers={"x-goog-api-key": "secret"})
-    assert failed.json()["error"] == {"code": 500, "message": "unexpected", "status": "INTERNAL"}
+    assert failed.json()["error"] == {
+        "code": 500,
+        "message": "Internal server error",
+        "status": "INTERNAL",
+    }
 
 
 def test_a_generated_file_is_served_only_through_the_signed_link_in_the_reply(locked):
@@ -1198,6 +1198,7 @@ def test_a_stream_that_gemini_breaks_off_ends_with_an_error(api, path):
 
     response = api.post(url, json=body)
 
+    assert "upstream went away" not in response.text
     assert "error" in _sse(response)[-1]
     if "chat" in path:
         assert response.text.endswith("data: [DONE]\n\n")

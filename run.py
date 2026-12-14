@@ -26,6 +26,7 @@ if __name__ == "__main__":
         host=server.host,
         port=server.port,
         log_config=None,
+        access_log=False,  # URLs may contain signed media tokens or SDK keys
         ssl_keyfile=https.key_file if https.enabled else None,
         ssl_certfile=https.cert_file if https.enabled else None,
     )

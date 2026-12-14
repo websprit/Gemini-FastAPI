@@ -97,12 +97,17 @@ def test_a_refusal_still_carries_cors_headers(monkeypatch):
     It depends on the order in which `create_app` adds its middleware, so it runs the real app.
     """
     monkeypatch.setattr(g_config.server, "max_request_body_bytes", LIMIT)
-    monkeypatch.setattr(g_config, "cors", CORSConfig(allow_origins=["https://example.com"]))
+    monkeypatch.setattr(g_config.server, "api_key", "test-key")
+    monkeypatch.setattr(
+        g_config, "cors", CORSConfig(enabled=True, allow_origins=["https://example.com"])
+    )
     client = TestClient(create_app())  # no `with`: the lifespan would log in to Google
 
     for body in (b"x" * (LIMIT + 1), _chunks(LIMIT * 5)):  # declared, then counted
         refused = client.post(
-            "/v1/chat/completions", content=body, headers={"Origin": "https://example.com"}
+            "/v1/chat/completions",
+            content=body,
+            headers={"Authorization": "Bearer test-key", "Origin": "https://example.com"},
         )
 
         assert refused.status_code == 413

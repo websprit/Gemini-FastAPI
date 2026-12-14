@@ -13,13 +13,13 @@ from gemini_webapi.types import WebImage
 from app.models.core import AppMessage
 from app.models.models import ResponseCreateRequest
 from app.server import media
-from app.server.chat import (
+from app.server.chat import _Sent
+from app.server.gemini import _stream_reply
+from app.server.streaming import (
     StreamingOutputFilter,
     _create_real_streaming_response,
     _create_responses_real_streaming_response,
-    _Sent,
 )
-from app.server.gemini import _stream_reply
 
 MODEL = "gemini-test"
 TOOL_CALL_OUTPUT = (

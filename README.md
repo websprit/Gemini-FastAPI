@@ -8,7 +8,7 @@
 
 Web-based Gemini models wrapped into an OpenAI-compatible API. Powered by [HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API).
 
-**Call Gemini's web-based models via API without an API Key, completely free!**
+**The gateway uses a Gemini web session and requires its own API key. The operator console has a separate key.**
 
 ## Features
 
@@ -25,36 +25,25 @@ Web-based Gemini models wrapped into an OpenAI-compatible API. Powered by [Hanao
 You need Python 3.13+, [uv](https://docs.astral.sh/uv/), and a Google account that can use [Gemini](https://gemini.google.com/). To run in a container instead, see [Docker](#docker).
 
 ```bash
-git clone https://github.com/Nativu5/Gemini-FastAPI.git
-cd Gemini-FastAPI
-uv sync
-```
-
-Put your cookies ([how to get them](#getting-your-cookies)) in `config/config.yaml`:
-
-```yaml
-gemini:
-  clients:
-    - id: "client-a"
-      cookies: "__Secure-1PSID=...; __Secure-1PSIDTS=...; ..."
-```
-
-Start the server, which listens on `http://localhost:8000`:
-
-```bash
+uv sync --locked
 uv run python run.py
 ```
 
-Model names come from Google and differ between accounts, so list them first and use one in a request:
+Run from this checkout. Open [the operator console](http://127.0.0.1:8000/admin).
+
+1. Sign in with the locally generated `.secrets/admin.key`. The primary API key is in `.secrets/api.key`.
+2. Enroll a short ID such as `work` or an email address such as `user@example.com`. The email serves only as an ID. In **导入凭证**, paste your authorized single-line Cookie value or select a `.cookie` or `.txt` file containing that value (up to 64 KiB). Click **验证并保存**. After successful validation, the server saves the credential in `.secrets/accounts/<id>.cookie` with mode 0600.
+3. Use **导入凭证** or **更新凭证** for enrolled accounts. Failed validation leaves the previous file intact. You can also prepare files on the server and enroll them with **加载并验证**. Enrolled files are checked about every 30 seconds and on demand. The service does not read browser profiles. The console works before any account is ready. Readiness returns 503 by default until an account connects.
+4. Issue a separate key for each user. These keys are shown only at creation. Keep the primary API key private.
+
+List the available models before replacing the example model name.
 
 ```bash
-curl http://localhost:8000/v1/models
-```
-
-```bash
-curl http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model": "MODEL_FROM_THE_LIST", "messages": [{"role": "user", "content": "Hello"}]}'
+API_KEY="$(cat .secrets/api.key)"
+curl http://127.0.0.1:8000/v1/models -H "Authorization: Bearer $API_KEY"
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"MODEL_FROM_THE_LIST","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 ### Getting your cookies
@@ -73,40 +62,18 @@ curl http://localhost:8000/v1/chat/completions \
 
 ## Docker
 
+Build this checkout. Supply two distinct random secrets of at least 24 characters each via the environment. The example publishes only on loopback. The container runs as UID 10001. Ensure bind mounts are accessible to that user. Use a trusted HTTPS reverse proxy for administration when Docker forwards traffic from a non-loopback address.
+
 ```bash
-docker run -p 8000:8000 \
-  -v $(pwd)/data:/app/data \
-  -v $(pwd)/cache:/app/cache \
-  -e CONFIG_SERVER__API_KEY="your-api-key-here" \
-  -e CONFIG_GEMINI__CLIENTS__0__ID="client-a" \
-  -e CONFIG_GEMINI__CLIENTS__0__COOKIES='your-cookie-header' \
-  -e GEMINI_COOKIE_PATH="/app/cache" \
-  ghcr.io/nativu5/gemini-fastapi
+docker build -t gemini-fastapi:local .
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -v gemini-data:/app/data -v gemini-cache:/app/cache \
+  -v gemini-private:/app/.secrets \
+  -e CONFIG_SERVER__API_KEY -e CONFIG_SERVER__ADMIN_KEY \
+  gemini-fastapi:local
 ```
 
-Or with Docker Compose:
-
-```yaml
-services:
-  gemini-fastapi:
-    image: ghcr.io/nativu5/gemini-fastapi:latest
-    ports:
-      - "8000:8000"
-    volumes:
-      # - ./config:/app/config      # Uncomment to use a custom config file
-      # - ./certs:/app/certs        # Uncomment to enable HTTPS with your certs
-      - ./data:/app/data
-      - ./cache:/app/cache
-    environment:
-      - CONFIG_SERVER__API_KEY=${API_KEY}
-      - CONFIG_GEMINI__CLIENTS__0__ID=client-a
-      - CONFIG_GEMINI__CLIENTS__0__COOKIES=${GEMINI_COOKIES}
-      - GEMINI_COOKIE_PATH=/app/cache # Must match the cache volume above
-    restart: on-failure:3
-```
-
-> [!IMPORTANT]
-> Mount both volumes. `/app/data` holds stored conversations and generated media. `/app/cache` holds the cookies the server refreshes, so you do not have to sign in again after recreating the container.
+The image excludes the checkout’s configuration. Mount `/app/config/config.yaml` read-only if needed. Preserve the data, cookie cache and private volumes. Reopening the database requires the matching `storage.key`. Redact query strings at your reverse proxy. See [deployment notes](CONFIG.md).
 
 ## API
 
@@ -118,10 +85,10 @@ services:
 | `GET /v1beta/models`, `GET /v1beta/models/{model}` | Gemini-native model listing. |
 | `POST /v1beta/models/{model}:generateContent` | Gemini-native generation. |
 | `POST /v1beta/models/{model}:streamGenerateContent` | Gemini-native streaming generation. |
-| `GET /health` | Readiness: storage and per-account status. |
+| `GET /health` | Readiness flag only. Details require operator authentication. |
 | `GET /media/{filename}` | Generated images and media. Responses link here with a signed token. |
 
-If `server.api_key` is set, send it as `Authorization: Bearer <key>`. The Gemini-native endpoints also accept the `x-goog-api-key` header and the `key` query parameter. A request to `/v1/models…` that sends its key either of those two ways is served by them as if it were `/v1beta/models…`, because that is where Google's SDKs send requests unless told otherwise. With no key set, the API and the media links are open to anyone who can reach the server.
+Model and generation endpoints require an API key. Prefer `Authorization: Bearer <key>` or the native `x-goog-api-key` header. Gemini also accepts the SDK’s `key` query parameter. Google-style authentication on `/v1/models…` selects the native routes. Signed media links grant access until expiry or revocation of the issuing API key.
 
 ### Compatibility
 

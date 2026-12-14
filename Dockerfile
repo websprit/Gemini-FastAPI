@@ -29,7 +29,8 @@ RUN --mount=type=cache,target=/var/cache/apt,id=apt,sharing=locked \
 set -eux
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates tini
-mkdir -p /app/cache /app/data
+useradd --uid 10001 --create-home gateway
+install -d -m 700 -o gateway -g gateway /app/cache /app/data /app/.secrets
 EOF
 
 ENV PATH="/app/.venv/bin:$PATH" \
@@ -38,16 +39,17 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 COPY --from=builder /app/.venv .venv/
 COPY app/ app/
-COPY config/ config/
+ENV CONFIG_SERVER__HOST=0.0.0.0 GEMINI_COOKIE_PATH=/app/cache
 COPY run.py run.py
 
+USER gateway
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s \
     --timeout=10s \
     --start-period=10m \
     --retries=3 \
-    CMD ["python", "-c", "import urllib.request; from app.utils import g_config; urllib.request.urlopen(f'http://127.0.0.1:{g_config.server.port}/health', timeout=5).close()"]
+    CMD ["python", "-c", "import ssl, urllib.request; from app.utils import g_config; s=g_config.server; scheme='https' if s.https.enabled else 'http'; urllib.request.urlopen(f'{scheme}://127.0.0.1:{s.port}/health',context=ssl._create_unverified_context() if s.https.enabled else None, timeout=5).close()"]
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
 

@@ -2,24 +2,29 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import mimetypes
+import os
 import re
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from gemini_webapi import ModelOutput
 from gemini_webapi.types.image import GeneratedImage, Image
 from gemini_webapi.types.video import GeneratedMedia, GeneratedVideo
 from loguru import logger
 
+from app.services import access, control
 from app.utils import g_config
+from app.utils.config import ChatMode
 from app.utils.helper import extract_image_dimensions
 
 MEDIA_STORE_DIR = Path(g_config.storage.media_path)
-MEDIA_STORE_DIR.mkdir(parents=True, exist_ok=True)
+MEDIA_STORE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 # The extension is whatever the upstream save produced, so it has to allow more than plain
 # alphanumerics (`.tar.gz`, `.x-m4a`) while still excluding every path separator, and with
@@ -33,7 +38,7 @@ def _resolve_media_file(media_store: Path, filename: str) -> Path | None:
     The name has to match the pattern this server generates, which excludes separators and
     traversal outright; the containment check then covers a store reached through a symlink.
     """
-    if not MEDIA_FILENAME_RE.fullmatch(filename):
+    if not MEDIA_FILENAME_RE.fullmatch(filename) or (media_store / filename).is_symlink():
         return None
 
     root = media_store.resolve()
@@ -45,21 +50,51 @@ def _resolve_media_file(media_store: Path, filename: str) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def get_media_token(filename: str) -> str:
-    """Generate a HMAC-SHA256 token for a filename using the API key."""
-    secret = g_config.server.api_key
-    if not secret:
-        return ""
+def _signature(filename: str, grant: str) -> str:
+    key = control.storage_key or (g_config.server.api_key or "").encode()
+    if not key:
+        raise RuntimeError("Missing signing key")
+    signing = hmac.digest(key, b"media-link-v1", "sha256")
+    return hmac.digest(signing, f"{grant}/{filename}".encode(), "sha256").hex()
 
-    return hmac.new(secret.encode(), filename.encode(), hashlib.sha256).hexdigest()
+
+def get_media_token(filename: str) -> str:
+    expiry = f"{int(time.time()) + g_config.server.media_ttl:016x}"
+    scope = access.current.get()
+    owner = scope.owner if scope else access.identity(g_config.server.api_key)
+    grant = expiry + access.digest(owner)[:32]
+    return grant + _signature(filename, grant)
 
 
 def verify_media_token(filename: str, token: str | None) -> bool:
-    """True if the token is the one signed for this file, or if no API key is configured:
-    media is then open, like the rest of the API."""
-    if expected := get_media_token(filename):
-        return hmac.compare_digest(token, expected) if token else False
-    return True
+    if not token or not re.fullmatch("[0-9a-f]{112}", token):
+        return False
+    if int(token[:16], 16) <= time.time() or not hmac.compare_digest(
+        token[48:], _signature(filename, token[:48])
+    ):
+        return False
+    owners = list(access.keys)
+    if primary := g_config.server.api_key:
+        owners.append(access.digest(primary))
+    return any(hmac.compare_digest(token[16:48], access.digest(owner)[:32]) for owner in owners)
+
+
+# Temporary chats use a bounded RAM cache after upstream downloads finish.
+_ephemeral: dict[str, bytes] = {}
+_RAM_LIMIT = 64 * 1024 * 1024
+
+
+def _discard(name: str) -> None:
+    if _ephemeral.pop(name, None) is None:
+        (MEDIA_STORE_DIR / name).unlink(missing_ok=True)
+
+
+def _managed(path: Path) -> bool:
+    return bool(MEDIA_FILENAME_RE.fullmatch(path.name)) and not path.is_symlink() and path.is_file()
+
+
+def media_usage() -> int:
+    return sum(p.stat().st_size for p in MEDIA_STORE_DIR.iterdir() if _managed(p))
 
 
 def cleanup_expired_media(ttl_seconds: int) -> int:
@@ -70,7 +105,7 @@ def cleanup_expired_media(ttl_seconds: int) -> int:
     cutoff = time.time() - ttl_seconds
     count = 0
     for file_path in MEDIA_STORE_DIR.iterdir():
-        if not file_path.is_file():
+        if not _managed(file_path):
             continue
         try:
             if file_path.stat().st_mtime < cutoff:
@@ -106,7 +141,9 @@ async def _image_to_base64(image: Image, temp_dir: Path) -> ProcessedImageData:
         saved_path = await image.save(path=str(temp_dir))
 
     original_path = Path(saved_path)
-    data = original_path.read_bytes()
+    if original_path.stat().st_size > 32 * 1024 * 1024:
+        raise ValueError("Generated image exceeds capacity")
+    data = await asyncio.to_thread(original_path.read_bytes)
     # The library names the file after its content type, so it always has an extension.
     random_name = f"img_{uuid.uuid4().hex}{original_path.suffix}"
     new_path = temp_dir / random_name
@@ -134,13 +171,17 @@ async def _media_to_local_file(
                 results[mtype] = path_map[spath]
                 continue
             original_path = Path(spath)
-            data = original_path.read_bytes()
+
+            def hash_file(path: Path) -> str:
+                with path.open("rb") as handle:
+                    return hashlib.file_digest(handle, "sha256").hexdigest()
+
+            fhash = await asyncio.to_thread(hash_file, original_path)
             # The library names the file after its content type, so it always has an extension.
             random_name = f"media_{uuid.uuid4().hex}{original_path.suffix}"
             new_path = temp_dir / random_name
             original_path.rename(new_path)
 
-            fhash = hashlib.sha256(data).hexdigest()
             results[mtype] = (random_name, fhash)
             path_map[spath] = (random_name, fhash)
         except Exception as e:
@@ -149,14 +190,45 @@ async def _media_to_local_file(
     return results
 
 
+_publish_lock = asyncio.Lock()
+
+
 async def _download(item: GeneratedFile) -> tuple[GeneratedFile, DownloadedData] | None:
-    """Download one generated file into the media store; None if that fails."""
+    """Publish only complete generated files, within the managed directory's budget."""
     try:
-        if isinstance(item, Image):
-            return item, await _image_to_base64(item, MEDIA_STORE_DIR)
-        return item, await _media_to_local_file(item, MEDIA_STORE_DIR)
+        temporary = g_config.gemini.chat_mode == ChatMode.TEMPORARY
+        with tempfile.TemporaryDirectory(dir=None if temporary else MEDIA_STORE_DIR) as stage:
+            folder = Path(stage)
+            if isinstance(item, Image):
+                image = await _image_to_base64(item, folder)
+                names = {image[3]}
+                result: DownloadedData = image
+            else:
+                media = await _media_to_local_file(item, folder)
+                names = {name for name, _ in media.values()}
+                result = media
+            if not all(_managed(folder / name) for name in names):
+                raise ValueError("Invalid generated file")
+            async with _publish_lock:
+                size = sum((folder / name).stat().st_size for name in names)
+                if temporary:
+                    if sum(map(len, _ephemeral.values())) + size > min(
+                        _RAM_LIMIT, g_config.storage.media_max_bytes
+                    ):
+                        raise ValueError("Temporary media capacity reached")
+                    for name in names:
+                        _ephemeral[name] = await asyncio.to_thread((folder / name).read_bytes)
+                        asyncio.get_running_loop().call_later(
+                            g_config.server.media_ttl, _ephemeral.pop, name, None
+                        )
+                    return item, result
+                if await asyncio.to_thread(media_usage) + size > g_config.storage.media_max_bytes:
+                    raise ValueError("Media capacity reached")
+                for name in names:
+                    os.replace(folder / name, MEDIA_STORE_DIR / name)
+            return item, result
     except Exception as exc:
-        logger.warning(f"Background download failed: {exc}")
+        logger.warning(f"Background download failed: {type(exc).__name__}")
         return None
 
 
@@ -179,7 +251,7 @@ class _Downloads:
         """Start downloading what this chunk mentions for the first time."""
         for item in [*output.images, *output.videos, *output.media]:
             url = getattr(item, "url", None) or getattr(item, "mp3_url", None)
-            if url and url not in self._seen_urls:
+            if url and url not in self._seen_urls and len(self._seen_urls) < 16:
                 self._seen_urls.add(url)
                 self._tasks.append(asyncio.create_task(_download(item)))
 
@@ -225,7 +297,7 @@ class _Downloads:
             return (markdown, None) if markdown else None
         *_, name, content_hash = data
         if content_hash in self._image_hashes:
-            (MEDIA_STORE_DIR / name).unlink(missing_ok=True)
+            _discard(name)
             return None
         self._image_hashes.add(content_hash)
         return f"![{item.title}]({_media_url(name, self._base_url)})", data
@@ -249,7 +321,7 @@ def _media_markdown(
     for kind, (name, content_hash) in files.items():
         kept = seen_hashes.setdefault(content_hash, name)
         if kept != name:
-            (MEDIA_STORE_DIR / name).unlink(missing_ok=True)
+            _discard(name)
             if kind in ("video", "audio"):
                 continue
         urls[kind] = _media_url(kept, base_url)
@@ -270,7 +342,19 @@ async def get_media(filename: str, token: str | None = Query(default=None)):
     if not verify_media_token(filename, token):
         raise HTTPException(status_code=403, detail="Invalid token")
 
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Referrer-Policy": "no-referrer",
+    }
+    if filename in _ephemeral:
+        return Response(
+            _ephemeral[filename],
+            media_type=mimetypes.guess_type(filename)[0] or "application/octet-stream",
+            headers=headers,
+        )
     file_path = _resolve_media_file(MEDIA_STORE_DIR, filename)
     if file_path is None:
         raise HTTPException(status_code=404, detail="Media not found")
-    return FileResponse(file_path)
+    return FileResponse(file_path, headers=headers)

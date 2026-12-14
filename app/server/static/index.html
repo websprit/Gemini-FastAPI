@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <link rel="icon" href="/admin/assets/mark.svg" />
+    <title>Gemini FastAPI · 管理控制台</title>
+    <link rel="stylesheet" href="/admin/assets/console.css" />
+    <script defer src="/admin/assets/console.js"></script>
+  </head>
+  <body>
+    <svg hidden xmlns="http://www.w3.org/2000/svg">
+      <symbol id="mark" viewBox="0 0 36 36">
+        <path
+          fill="currentColor"
+          d="M17 2Q19 16 33 18Q19 20 17 34Q15 20 1 18Q15 16 17 2"
+        />
+        <circle cx="29" cy="6" r="3" fill="currentColor" />
+      </symbol>
+      <symbol id="people" viewBox="0 0 24 24">
+        <circle cx="9" cy="8" r="4" />
+        <path
+          d="M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2M16 5a4 4 0 0 1 0 7m2 3a5 5 0 0 1 4 5"
+        />
+      </symbol>
+      <symbol id="key" viewBox="0 0 24 24">
+        <path d="M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-2z" />
+        <circle cx="16" cy="8" r="1" />
+      </symbol>
+      <symbol id="tune" viewBox="0 0 24 24">
+        <path d="M2 7h6m6 0h8M2 17h10m6 0h4" />
+        <circle cx="11" cy="7" r="3" />
+        <circle cx="15" cy="17" r="3" />
+      </symbol>
+      <symbol id="storage" viewBox="0 0 24 24">
+        <ellipse cx="12" cy="5" rx="9" ry="3" />
+        <path d="M3 5v14c0 4 18 4 18 0V5M3 12c0 4 18 4 18 0" />
+      </symbol>
+      <symbol id="pulse" viewBox="0 0 24 24">
+        <path d="M1 12h5L10 3l4 18 4-9h5" />
+      </symbol>
+      <symbol id="refresh" viewBox="0 0 24 24">
+        <path d="M20 8a9 9 0 1 0 0 8m0-14v6h-6" />
+      </symbol>
+    </svg>
+    <section id="login">
+      <form id="signin">
+        <div class="brand">
+          <svg><use href="#mark" /></svg>Gemini FastAPI
+        </div>
+        <h1>登录管理控制台</h1>
+        <p>管理账号、调用密钥和网关配置。</p>
+        <label
+          >管理密钥<input
+            id="password"
+            type="password"
+            required
+            autocomplete="current-password"
+            placeholder="输入独立的管理密钥"
+            autofocus
+        /></label>
+        <button class="primary">登录控制台　→</button>
+        <p id="error" role="alert"></p>
+        <small
+          >本机首次启动时，默认管理密钥保存在项目目录下的
+          <code>.secrets/admin.key</code>。请勿输入 Google Cookie
+          或调用密钥。</small
+        >
+      </form>
+    </section>
+    <div id="console" hidden>
+      <aside>
+        <div class="brand">
+          <svg><use href="#mark" /></svg>Gemini FastAPI
+        </div>
+        <small>管理控制台</small>
+        <nav>
+          <button data-page="accounts">
+            <svg><use href="#people" /></svg>账号管理
+          </button>
+          <button data-page="keys">
+            <svg><use href="#key" /></svg>调用密钥
+          </button>
+          <button data-page="storage">
+            <svg><use href="#storage" /></svg>存储与清理
+          </button>
+          <button data-page="settings">
+            <svg><use href="#tune" /></svg>网关设置
+          </button>
+        </nav>
+        <footer>
+          <div id="host"></div>
+          <button id="logout">退出登录</button>
+        </footer>
+      </aside>
+      <main>
+        <header>
+          <div>
+            <h1 id="title"></h1>
+            <small id="updated"></small>
+          </div>
+          <button id="reload">
+            <svg><use href="#refresh" /></svg>刷新
+          </button>
+        </header>
+        <div id="stats"></div>
+        <section id="accounts" class="page">
+          <article>
+            <div class="heading">
+              <div>
+                <h2>Gemini 账号</h2>
+                <p id="auto"></p>
+              </div>
+              <button class="primary" id="add">＋ 添加账号</button>
+            </div>
+            <div id="discovered"></div>
+            <div id="rows"></div>
+          </article>
+          <article>
+            <h2>可用模型</h2>
+            <p>根据已连接账号的权限自动发现</p>
+            <div id="models"></div>
+          </article>
+        </section>
+        <section id="keys" class="page" hidden>
+          <article>
+            <div class="heading">
+              <div>
+                <h2>调用密钥</h2>
+                <p>为每个使用者签发独立密钥，分别计算限额和匹配会话。</p>
+              </div>
+              <button class="primary" id="issue">＋ 签发密钥</button>
+            </div>
+            <div id="tokens"></div>
+          </article>
+          <article>
+            <h2>接入地址</h2>
+            <p>主密钥由服务器管理。客户端可使用主密钥或单独签发的调用密钥。</p>
+            <label>OpenAI Base URL<input id="endpoint" readonly /></label
+            ><small
+              >通过 Authorization 请求头发送 Bearer 密钥。Gemini
+              原生客户端可使用 x-goog-api-key。</small
+            >
+          </article>
+        </section>
+        <section id="storage" class="page" hidden>
+          <article>
+            <h2>存储用量</h2>
+            <div id="usage"></div>
+            <p>
+              新会话只记录摘要与加密元数据。临时会话跳过会话库，生成的媒体下载后仅暂存在内存中。
+            </p>
+          </article>
+          <article>
+            <h2>远端删除任务</h2>
+            <p id="queue"></p>
+            <button id="retry">重新提交失败任务</button>
+          </article>
+        </section>
+        <section id="settings" class="page" hidden>
+          <form id="preferences">
+            <article>
+              <h2>请求与调度</h2>
+              <div class="fields">
+                <label
+                  >每个密钥每分钟请求数<input
+                    name="requests_per_minute"
+                    min="1"
+                    max="60000"
+                    type="number"
+                    required
+                /></label>
+                <label
+                  >全局并发上限<input
+                    name="max_concurrent"
+                    min="1"
+                    max="512"
+                    type="number"
+                    required
+                /></label>
+                <label
+                  >单账号并发上限<input
+                    name="per_client"
+                    min="1"
+                    max="64"
+                    type="number"
+                    required
+                /></label>
+                <label
+                  >健康检查策略<select name="guest_mode">
+                    <option value="strict">严格 · 全部账号可用</option>
+                    <option value="adaptive">自适应 · 至少一个可用</option>
+                    <option value="permissive">宽松 · 忽略账号异常</option>
+                  </select></label
+                >
+                <label
+                  ><input type="checkbox" name="extended_thinking" />
+                  启用扩展思考</label
+                >
+              </div>
+            </article>
+            <article>
+              <h2>数据保留</h2>
+              <div class="fields">
+                <label
+                  >会话模式<select name="chat_mode">
+                    <option value="normal">普通 · 保留远端历史</option>
+                    <option value="temporary">临时 · 不写入会话库</option>
+                    <option value="auto_delete">
+                      自动删除 · 清理本地及远端
+                    </option>
+                  </select></label
+                >
+                <label
+                  >本地保留天数（0 为永久）<input
+                    name="retention_days"
+                    type="number"
+                    min="0"
+                    max="3650"
+                    required
+                /></label>
+                <label
+                  >自动删除闲置时间（秒）<input
+                    name="auto_delete_ttl"
+                    type="number"
+                    min="60"
+                    max="31536000"
+                    required
+                /></label>
+                <label
+                  >媒体链接有效期（秒）<input
+                    name="media_ttl"
+                    type="number"
+                    min="30"
+                    max="86400"
+                    required
+                /></label>
+              </div>
+              <p>
+                缩短保留时间可能清理已有文件。自动删除模式会尝试删除对应的
+                Google 会话。
+              </p>
+            </article>
+            <div class="actions">
+              <button type="button" id="reset">放弃修改</button
+              ><button class="primary">保存并应用</button>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+    <dialog id="entry">
+      <form id="create">
+        <h2 id="prompt"></h2>
+        <label id="label" for="name"></label
+        ><input
+          id="name"
+          required
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          aria-describedby="guide"
+        />
+        <p id="guide"></p>
+        <div class="actions">
+          <button type="button" data-close>取消</button
+          ><button class="primary">确认</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="credential" aria-labelledby="credential-title">
+      <form id="import" autocomplete="off">
+        <h2 id="credential-title"></h2>
+        <p id="credential-account"></p>
+        <div class="methods" role="group" aria-label="导入方式">
+          <button type="button" id="paste-method">粘贴 Cookie</button>
+          <button type="button" id="file-method">选择文件</button>
+        </div>
+        <div id="paste-panel">
+          <label for="credential-value">Cookie 值</label>
+          <input
+            type="password"
+            id="credential-value"
+            autocomplete="new-password"
+            spellcheck="false"
+            autocapitalize="none"
+            placeholder="粘贴已授权的单行值，省略 Cookie: 前缀"
+          />
+        </div>
+        <div id="file-panel" hidden>
+          <label for="credential-file">单行文本文件（.cookie 或 .txt）</label>
+          <input
+            type="file"
+            id="credential-file"
+            accept=".cookie,.txt,text/plain"
+          />
+        </div>
+        <p id="credential-note"></p>
+        <p id="credential-error" role="alert" hidden></p>
+        <div class="actions">
+          <button type="button" data-close id="cancel-import">取消</button>
+          <button class="primary" id="save-credential">验证并保存</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="issued">
+      <h2>已签发调用密钥</h2>
+      <p>密钥只显示一次，请妥善保存。</p>
+      <input id="once" readonly />
+      <div class="actions">
+        <button id="copy">复制</button
+        ><button data-close class="primary">已保存</button>
+      </div>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

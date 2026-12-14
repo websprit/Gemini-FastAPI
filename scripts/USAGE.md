@@ -47,3 +47,7 @@ With `gemini.chat_mode: "auto_delete"`, the chats behind the removed records are
 
 - A duration queues them for deletion from the Google account. The running server carries that out on its next cleanup pass.
 - `all` also discards that queue, so those chats stay in the Google account.
+
+## Encrypted stores
+
+Use the matching private directory (`CONFIG_SERVER__SECRETS_DIR`, default `.secrets`) when rotating a database created by the new gateway. Run maintenance while the service is stopped. A missing or incorrect storage key stops rotation. The dump utility shows raw records, including ciphertext for encrypted values. It cannot recover prompts omitted from new records. Treat exports as sensitive because legacy records and deletion queues can still contain plaintext.

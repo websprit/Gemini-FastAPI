@@ -352,7 +352,7 @@ def test_a_system_message_with_an_attachment_is_not_moved_into_a_gem():
     assert rest == messages
 
 
-def test_the_pool_is_closed_at_shutdown_even_after_the_cleanup_task_failed(monkeypatch):
+def test_the_pool_is_closed_at_shutdown_even_after_the_cleanup_task_failed(monkeypatch, tmp_path):
     closed = []
 
     class _Pool:
@@ -364,18 +364,20 @@ def test_the_pool_is_closed_at_shutdown_even_after_the_cleanup_task_failed(monke
         async def close(self) -> None:
             closed.append(True)
 
-    async def broken() -> None:
+    async def broken(_wakeup) -> None:
         raise RuntimeError("store is unusable")
 
     monkeypatch.setattr(main_module, "GeminiClientPool", _Pool)
     monkeypatch.setattr(
         main_module, "LMDBConversationStore", lambda: SimpleNamespace(prune_stale_indexes=lambda: 0)
     )
-    monkeypatch.setattr(main_module, "available_models", lambda pool: [])
+    monkeypatch.setenv("GEMINI_COOKIE_PATH", str(tmp_path / "cache"))
+    monkeypatch.setattr(main_module.control, "bootstrap", lambda: None)
+    monkeypatch.setattr(main_module.g_config.storage, "path", str(tmp_path))
     monkeypatch.setattr(main_module, "_run_retention_cleanup", broken)
 
     async def serve_and_stop() -> None:
-        async with main_module.lifespan(cast(Any, None)):
+        async with main_module.lifespan(cast(Any, SimpleNamespace(state=SimpleNamespace()))):
             await asyncio.sleep(0)  # the cleanup task fails here
 
     asyncio.run(serve_and_stop())

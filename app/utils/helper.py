@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import functools
 import hashlib
@@ -20,7 +21,7 @@ from urllib.parse import urlparse
 import orjson
 import referencing
 import regex
-from curl_cffi import CurlFollow, CurlHttpVersion, requests
+from curl_cffi import CurlHttpVersion, CurlOpt, requests
 from jsonschema import SchemaError, ValidationError, validators
 from jsonschema.validators import validator_for
 from loguru import logger
@@ -535,40 +536,39 @@ async def save_file_to_tempfile(
         return Path(tmp.name)
 
 
-def reject_unsafe_url(url: str) -> None:
-    """Reject remote URLs that could target internal/private networks (SSRF guard).
-
-    Allows only http/https. When `gemini.allow_private_url_fetch` is false (default),
-    any resolved address that is loopback, RFC1918-private, link-local, reserved,
-    multicast or unspecified is refused. DNS-rebinding TOCTOU between resolve and
-    fetch is a known residual; the opt-out knob exists for localhost-served images.
-    """
+def reject_unsafe_url(url: str) -> list[str]:
+    """Resolve once. Return curl DNS pins for this exact host and port."""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r} (only http/https allowed)")
-
+        raise ValueError("Unsupported URL scheme (only http/https allowed)")
     host = parsed.hostname
     if not host:
         raise ValueError("URL must include a hostname")
-
-    if g_config.gemini.allow_private_url_fetch:
-        return
-
+    if (
+        not re.fullmatch(r"[A-Za-z0-9.:-]+", host)
+        or parsed.username is not None
+        or "\\" in url
+        or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url)
+        or parsed.port == 0
+    ):
+        raise ValueError("Invalid remote URL")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
-        addrinfos = socket.getaddrinfo(host, None)
-    except socket.gaierror as e:
-        raise ValueError(f"Could not resolve host {host!r}: {e}") from e
-
-    for addrinfo in addrinfos:
-        ip = ipaddress.ip_address(addrinfo[4][0])
-        # `is_global` covers private, loopback, link-local, reserved, unspecified,
-        # documentation and shared-address ranges. Multicast is the exception:
-        # ipaddress reports it as global even though it is not a valid fetch target.
-        if not ip.is_global or ip.is_multicast:
-            raise ValueError(
-                f"Refusing to fetch private/reserved address {ip} for host {host!r} "
-                "(set gemini.allow_private_url_fetch=true to override)"
-            )
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("Could not resolve remote host") from exc
+    pins = []
+    for addr in addresses:
+        ip = ipaddress.ip_address(addr[4][0])
+        if not g_config.gemini.allow_private_url_fetch and (not ip.is_global or ip.is_multicast):
+            raise ValueError("Refusing to fetch private/reserved address")
+        pins.append(f"[{ip}]" if ip.version == 6 else str(ip))
+    if not pins:
+        raise ValueError("Could not resolve remote host")
+    if ":" in host:
+        ipaddress.IPv6Address(host)
+        return []
+    return [f"{host}:{port}:{pins[0]}"]
 
 
 async def save_url_to_tempfile(url: str, tempdir: Path | None = None) -> Path:
@@ -582,7 +582,14 @@ async def save_url_to_tempfile(url: str, tempdir: Path | None = None) -> Path:
             tmp.write(data)
             return Path(tmp.name)
 
-    reject_unsafe_url(url)
+    from app.services import access
+
+    scope = access.current.get()
+    if scope:
+        scope.attachments += 1
+        if scope.attachments > 10:
+            raise ValueError("Too many remote attachments")
+    pins = await asyncio.to_thread(reject_unsafe_url, url)
     url_suffix = Path(urlparse(url).path).suffix or ".bin"
     downloaded = 0
     temp_path: Path | None = None
@@ -591,20 +598,28 @@ async def save_url_to_tempfile(url: str, tempdir: Path | None = None) -> Path:
         with tempfile.NamedTemporaryFile(delete=False, suffix=url_suffix, dir=tempdir) as tmp:
             temp_path = Path(tmp.name)
 
-            def receive_chunk(chunk: bytes) -> None:
+            def receive_chunk(chunk: bytes) -> int:
                 nonlocal downloaded
                 downloaded += len(chunk)
+                if scope:
+                    scope.fetched += len(chunk)
+                    if scope.fetched > 40 * 1024 * 1024:
+                        raise ValueError("Remote attachment budget exhausted")
                 if downloaded > MAX_REMOTE_FETCH_BYTES:
-                    raise ValueError(f"Remote fetch exceeded {MAX_REMOTE_FETCH_BYTES} bytes: {url}")
-                tmp.write(chunk)
+                    raise ValueError(f"Remote fetch exceeded {MAX_REMOTE_FETCH_BYTES} bytes")
+                return tmp.write(chunk)
 
             async with requests.AsyncSession(
                 impersonate="chrome",
-                allow_redirects=CurlFollow.SAFE,
+                allow_redirects=False,
+                trust_env=False,
+                curl_options={CurlOpt.PROXY: "", **({CurlOpt.RESOLVE: pins} if pins else {})},
                 http_version=CurlHttpVersion.NONE,
                 timeout=g_config.gemini.url_fetch_timeout,
             ) as client:
                 resp = await client.get(url, content_callback=receive_chunk)
+                if 300 <= getattr(resp, "status_code", 200) < 400:
+                    raise ValueError("Remote redirects are not allowed")
                 resp.raise_for_status()
                 content_type = resp.headers.get("content-type")
 

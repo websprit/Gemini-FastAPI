@@ -62,9 +62,6 @@ from app.server.chat import (
     _resolve_model_name,
     _send_request,
     _Sent,
-    _Streamed,
-    _tool_choice_failure,
-    _visible_deltas,
     available_models,
 )
 from app.server.media import _Downloads
@@ -80,6 +77,9 @@ from app.utils.helper import (
     process_llm_output,
     validate_json_schema,
 )
+
+from .output import _tool_choice_failure
+from .streaming import _Streamed, _visible_deltas
 
 router = APIRouter(dependencies=[Depends(verify_gemini_api_key)])
 
@@ -515,7 +515,7 @@ async def gemini_generate_content(
     visible_output += media_markdown
 
     usage = calculate_usage(sent.sent.prepared, visible_output, tool_calls, thoughts)
-    sent.sent.persist(_stored_reply(visible_output, images), tool_calls)
+    await sent.sent.persist(_stored_reply(visible_output, images), tool_calls)
 
     parts = [GeminiPart(text=thoughts, thought=True)] if thoughts else []
     if visible_output:
@@ -570,7 +570,7 @@ async def _stream_reply(sent: _SentRequest, base_url: str) -> AsyncGenerator[str
             ):
                 yield _part_frame(GeminiPart(text=delta, thought=is_thought or None))
         except Exception as e:
-            logger.exception(f"[Gemini API] Streaming error: {e}")
+            logger.error(f"[Gemini API] Streaming error: {type(e).__name__}")
             yield _error_frame(500, "Streaming error occurred.")
             return
 
@@ -622,7 +622,7 @@ async def _stream_reply(sent: _SentRequest, base_url: str) -> AsyncGenerator[str
                 modelVersion=sent.model_name,
             )
         )
-        sent.sent.persist(_stored_reply(visible_output, images), tool_calls)
+        await sent.sent.persist(_stored_reply(visible_output, images), tool_calls)
     finally:
         # Whatever ended the stream early - an error, or the client going away.
         await downloads.cancel()

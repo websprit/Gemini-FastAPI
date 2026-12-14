@@ -1,3 +1,4 @@
+import asyncio
 import io
 import reprlib
 import uuid
@@ -10,7 +11,6 @@ from typing import Any, Literal, cast
 
 import orjson
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
 from gemini_webapi import ModelOutput
 from gemini_webapi.client import ChatSession
 from gemini_webapi.exceptions import AuthError, ModelInvalidError
@@ -37,7 +37,6 @@ from app.models import (
     ModelData,
     ModelListResponse,
     ResponseCreateRequest,
-    ResponseCreateResponse,
     ResponseFormatJSONObject,
     ResponseFormatText,
     ResponseFormatTextJSONSchemaConfig,
@@ -50,28 +49,23 @@ from app.models import (
     ResponseOutputRefusal,
     ResponseOutputText,
     ResponseReasoningItem,
-    ResponseTextConfig,
     ResponseUsage,
     StructuredOutputRequirement,
-    SummaryTextContent,
     ToolChoiceFunction,
     ToolChoiceTypes,
 )
-from app.server.media import ProcessedImageData, _Downloads
+from app.server.media import _Downloads
 from app.server.middleware import (
     get_temp_dir,
     verify_api_key,
 )
-from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
+from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore, access
 from app.services.client import process_conversation
 from app.services.lmdb import cid_of
 from app.utils import g_config
 from app.utils.config import ChatMode
 from app.utils.helper import (
     SCHEMA_ADHERENCE_PROMPT,
-    STREAM_FLUSH_TAIL_RE,
-    STREAM_MASTER_RE,
-    STREAM_TAIL_RE,
     STRICT_SCHEMA_ADHERENCE_PROMPT,
     STRUCTURED_JSON_WRAP_HINT,
     StructuredOutputValidationError,
@@ -81,14 +75,15 @@ from app.utils.helper import (
     build_tool_prompt,
     calculate_usage,
     convert_to_app_messages,
-    dump_model,
     extract_named_tool_choice,
     normalize_app_message_role,
     process_llm_output,
-    strip_system_hints,
     text_from_message,
     validate_json_schema,
 )
+
+from .output import _create_responses_standard_payload, _image_generation_call, _tool_choice_failure
+from .streaming import _create_real_streaming_response, _create_responses_real_streaming_response
 
 MAX_CHARS_PER_REQUEST = int(g_config.gemini.max_chars_per_request * 0.9)
 # Google's temporary chat mode accepts a smaller payload than a normal chat, so tighten
@@ -96,107 +91,7 @@ MAX_CHARS_PER_REQUEST = int(g_config.gemini.max_chars_per_request * 0.9)
 TEMPORARY_MAX_CHARS_PER_REQUEST = int(MAX_CHARS_PER_REQUEST * 0.9)
 
 router = APIRouter(dependencies=[Depends(verify_api_key)])
-_AVAILABLE_MODELS_CACHE: list[ModelData] | None = None
-
-
-def _echoed_tools(request: ResponseCreateRequest) -> dict[str, Any]:
-    """The tools and tool choice of a request, as its response reports them back.
-
-    An omitted `strict` is reported as `false`: only `strict: true` is enforced here.
-    """
-    choice = request.tool_choice
-    return {
-        "tools": [
-            {**dump_model(tool), "strict": bool(tool.strict)}
-            if isinstance(tool, FunctionTool)
-            else dump_model(tool)
-            for tool in request.tools or []
-        ],
-        "tool_choice": choice or "auto" if isinstance(choice, str | None) else dump_model(choice),
-    }
-
-
-def _create_responses_standard_payload(
-    response_id: str,
-    created_time: int,
-    detected_tool_calls: list[AppToolCall] | None,
-    image_call_items: list[ImageGenerationCall],
-    message_text: str | None,
-    usage: ResponseUsage,
-    request: ResponseCreateRequest,
-    structured_requirement: StructuredOutputRequirement | None = None,
-    full_thoughts: str | None = None,
-    message_id: str | None = None,
-    reason_id: str | None = None,
-) -> ResponseCreateResponse:
-    """The completed response object: the JSON body, or a stream's `response.completed` event.
-
-    Its items are the reasoning, the message (None for no message), the images and the function
-    calls, in the order a stream adds them. A stream adds thoughts that arrive after its message
-    began as a second reasoning item, right after the message.
-    """
-    message_id = message_id or f"msg_{uuid.uuid4().hex[:24]}"
-    reason_id = reason_id or f"rs_{uuid.uuid4().hex[:24]}"
-    now_ts = int(datetime.now(tz=UTC).timestamp())
-
-    output_items: list[Any] = []
-    if full_thoughts:
-        output_items.append(
-            ResponseReasoningItem(
-                id=reason_id,
-                status="completed",
-                summary=[SummaryTextContent(text=full_thoughts)],
-            )
-        )
-
-    if message_text is not None:
-        output_items.append(
-            ResponseOutputMessage(
-                id=message_id,
-                role="assistant",
-                content=[ResponseOutputText(text=message_text)],
-            )
-        )
-    output_items.extend(image_call_items)
-
-    if detected_tool_calls:
-        output_items.extend(
-            [
-                ResponseFunctionToolCall(
-                    id=call.id,
-                    call_id=call.id,
-                    name=call.function.name,
-                    arguments=call.function.arguments,
-                )
-                for call in detected_tool_calls
-            ]
-        )
-
-    text_config = request.text.model_copy(deep=True) if request.text else ResponseTextConfig()
-    if request.response_format and request.response_format.get("type") == "json_schema":
-        legacy_config = request.response_format.get("json_schema") or {}
-        text_config.format = ResponseFormatTextJSONSchemaConfig(
-            name=legacy_config.get("name"),
-            schema=legacy_config.get("schema"),
-            description=legacy_config.get("description"),
-        )
-
-    # Report the enforcement applied, not the value the request carried: a client that reads
-    # `strict: true` back may skip its own validation.
-    if isinstance(text_config.format, ResponseFormatTextJSONSchemaConfig):
-        text_config.format.strict = bool(structured_requirement and structured_requirement.strict)
-
-    return ResponseCreateResponse(
-        id=response_id,
-        created_at=created_time,
-        completed_at=now_ts,
-        model=request.model,
-        output=output_items,
-        usage=usage,
-        metadata=request.metadata or {},
-        **_echoed_tools(request),
-        text=text_config,
-    )
+_first_seen: dict[str, int] = {}
 
 
 @dataclass
@@ -208,7 +103,7 @@ class _Sent:
     model: str  # resolved; what the chat is stored under
     prepared: list[AppMessage]  # with the tool and output instructions; what is stored
 
-    def persist(
+    async def persist(
         self, reply: str | list[AppContentItem] | None, tool_calls: list[AppToolCall] | None
     ) -> None:
         """Record this turn as the client's latest chat and store the history so a later request
@@ -218,7 +113,9 @@ class _Sent:
         # before the store, so a persistence failure cannot leave a closed window looking reusable,
         # and in every mode, since a guest's chats are ephemeral whatever the mode.
         client.latest_chat_cid = cid_of(self.session.metadata)
-        chat_scope = client.chat_scope(_use_temporary_chat_mode())
+        if _use_temporary_chat_mode():
+            return
+        chat_scope = client.chat_scope(False)
 
         try:
             reply_message = AppMessage(
@@ -227,7 +124,8 @@ class _Sent:
 
             # An ephemeral chat is worth storing like any other while its window is live, tagged
             # with that window so a later session cannot mistake it for one of its own.
-            LMDBConversationStore().store(
+            await asyncio.to_thread(
+                LMDBConversationStore().store,
                 client_id=client.id,
                 model=self.model,
                 messages=[*self.prepared, reply_message],
@@ -367,32 +265,6 @@ def _log_ignored_openai_options(
             "Ignoring option(s) unsupported by the Gemini Web upstream: "
             f"{', '.join(sorted(ignored))}"
         )
-
-
-def _tool_choice_failure(
-    tool_choice: Any,
-    tool_calls: list[AppToolCall],
-    *,
-    has_images: bool = False,
-    has_image_tool: bool = False,
-) -> str | None:
-    """Describe how the model failed a forced tool_choice, or None if it honored it.
-
-    Gemini Web has no constrained decoding, so a forced choice is only ever a prompt
-    instruction; this is the check that the instruction actually took.
-
-    An image only discharges `required` when an image-generation tool was declared, so that an
-    image Gemini volunteers on its own cannot stand in for the function call that was forced.
-    """
-    if tool_choice == "required" and not tool_calls and not (has_images and has_image_tool):
-        return "The model did not return a required tool result"
-    if (target_name := extract_named_tool_choice(tool_choice)) and all(
-        call.function.name != target_name for call in tool_calls
-    ):
-        return f"The model did not call the required function {target_name!r}"
-    if isinstance(tool_choice, ToolChoiceTypes) and not has_images:
-        return "The model did not return a required image generation result"
-    return None
 
 
 def _tool_choice_declaration_error(
@@ -614,29 +486,28 @@ def _resolve_model_name(pool: GeminiClientPool, name: str) -> str:
     unavailable, from narrowing what the whole pool accepts.
     """
     # A registry outlives an auto-close, so an idle client still resolves.
+    if not pool.clients:
+        raise HTTPException(503, "No configured Gemini account")
     for client in sorted(pool.clients, key=lambda c: (c.is_guest(), not c.running())):
         with suppress(ValueError):  # also what a client that never initialized raises
             return client.resolve_model(name).model_name
 
+    if not any(c.is_healthy() for c in pool.clients):
+        raise HTTPException(503, "No healthy Gemini account")
     raise ValueError(f"Model '{name}' is not available on any Gemini client.")
 
 
 def available_models(pool: GeminiClientPool) -> list[ModelData]:
-    """The models the clients discovered, listed once and kept: `created` is when that was."""
-    global _AVAILABLE_MODELS_CACHE
-    if _AVAILABLE_MODELS_CACHE is None:
-        now = int(datetime.now(tz=UTC).timestamp())
-        # A guest session registers the models it can see but may only use the default one;
-        # advertising the rest would promise what it cannot serve.
-        names = dict.fromkeys(
-            model.model_name
-            for client in pool.clients
-            for model in client.list_models() or []
-            if model.is_available
-        )
-        _AVAILABLE_MODELS_CACHE = [ModelData(id=name, created=now) for name in names]
-        logger.info(f"Cached {len(_AVAILABLE_MODELS_CACHE)} available model(s).")
-    return list(_AVAILABLE_MODELS_CACHE)
+    """Reflect account changes immediately; keep a stable timestamp per model."""
+    names = dict.fromkeys(
+        model.model_name
+        for client in pool.clients
+        if client.is_healthy()
+        for model in client.list_models() or []
+        if model.is_available
+    )
+    now = int(datetime.now(tz=UTC).timestamp())
+    return [ModelData(id=name, created=_first_seen.setdefault(name, now)) for name in names]
 
 
 def _is_reusable_chat(conv: ConversationInStore, client: GeminiClientWrapper) -> bool:
@@ -699,43 +570,23 @@ async def _find_reusable_session(
     resolved_model: str, messages: list[AppMessage], require_account: bool
 ) -> tuple[ChatSession, list[AppMessage], ConversationInStore] | None:
     """Find an existing chat session matching the longest suitable history prefix."""
-    search_end = len(messages)
-    while search_end >= 2:
-        search_history = messages[:search_end]
-        if search_history[-1].role in {"assistant", "system", "tool"}:
-            try:
-                if conv := LMDBConversationStore().find(resolved_model, search_history):
-                    client = await GeminiClientPool().acquire(conv.client_id)
-                    if require_account and client.is_guest():
-                        # Continuing here would fail on the upload; a fresh chat on an
-                        # authenticated client can still serve the request.
-                        logger.debug(
-                            f"Client {client.id} owns the match but is a guest session and this "
-                            "request needs an upload; starting a fresh conversation."
-                        )
-                        break
-                    # Checked after acquiring: acquire may restart a closed client, which rerolls
-                    # the scope, invalidating any ephemeral window.
-                    if not _is_reusable_chat(conv, client):
-                        # Every prefix of one conversation carries the same cid and scope, so if
-                        # the longest match is not the live window, no shorter one will be either.
-                        break
-                    session = client.start_chat(
-                        metadata=conv.metadata, model=client.usable_model(resolved_model)
-                    )
-                    logger.debug(
-                        f"Match found at prefix length {search_end}/{len(messages)}. Client: {conv.client_id}"
-                    )
-                    return session, messages[search_end:], conv
-            except Exception as e:
-                logger.warning(
-                    f"Error checking LMDB for reusable session at length {search_end}: {e}"
-                )
-                break
-        search_end -= 1
-
-    logger.debug(f"No reusable session found for {len(messages)} messages.")
-    return None
+    if _use_temporary_chat_mode() or len(messages) < 2:
+        return None
+    match = await asyncio.to_thread(
+        LMDBConversationStore().longest_prefix, resolved_model, messages
+    )
+    if not match:
+        return None
+    conv, search_end = match
+    try:
+        client = await GeminiClientPool().acquire(conv.client_id)
+    except (ValueError, RuntimeError):
+        return None
+    if (require_account and client.is_guest()) or not _is_reusable_chat(conv, client):
+        access.release(client.id)
+        return None
+    session = client.start_chat(metadata=conv.metadata, model=client.usable_model(resolved_model))
+    return session, messages[search_end:], conv
 
 
 def _use_temporary_chat_mode() -> bool:
@@ -861,6 +712,8 @@ async def _send_request(
     fails.
     """
     pool = GeminiClientPool()
+    if scope := access.current.get():
+        scope.model = resolved_model
     system_prompt, without_system = _extract_leading_system_prompt(history)
     if not without_system:
         system_prompt = None  # a request that is only a system prompt keeps it as its message
@@ -890,18 +743,23 @@ async def _send_request(
                 else prepared
             )
             session = client.start_chat(model=client.usable_model(resolved_model), gem=gem_id)
+        except HTTPException:
+            raise
         except Exception as e:
-            logger.error(f"Error in preparing conversation: {e}")
+            logger.error("Error preparing conversation")
             raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="No available upstream client",
             ) from e
     try:
         m_input, files = await process_conversation(to_send, tmp_dir)
     except ValueError as e:  # an attachment that is refused, or whose data is not valid
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     except Exception as e:
-        logger.error(f"Error in preparing conversation: {e}")
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
+        logger.error(f"Error in preparing conversation: {type(e).__name__}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="No available upstream client"
+        ) from e
 
     try:
         logger.debug(
@@ -923,6 +781,7 @@ async def _send_request(
             )
             m_input, files = await process_conversation(prepared, tmp_dir)
             # Built before acquiring, so a replay that needs an upload is not handed to a guest.
+            access.release(client.id)
             client = await pool.acquire(
                 require_account=bool(files) or len(m_input) > _max_chars_per_request()
             )
@@ -932,674 +791,16 @@ async def _send_request(
         # finished answer is refused then; a stream has already gone out.
         if isinstance(output, ModelOutput) and client.signed_out():
             raise AuthError(f"Google no longer accepts the cookies of client {client.id}.")
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Gemini API error: {e}")
+        logger.error(f"Gemini API error: {type(e).__name__}")
         # Cookies rejected, possibly found so by another request's heartbeat: the service is
         # unavailable, not Gemini at fault.
         unavailable = isinstance(e, AuthError) or client.signed_out()
         code = status.HTTP_503_SERVICE_UNAVAILABLE if unavailable else status.HTTP_502_BAD_GATEWAY
-        raise HTTPException(status_code=code, detail=str(e)) from e
+        raise HTTPException(status_code=code, detail="Upstream request failed") from e
     return _Sent(output, session, resolved_model, prepared)
-
-
-class StreamingOutputFilter:
-    """
-    Filter to suppress technical protocol markers, tool calls, and system hints from the stream.
-    Uses a stack-based state machine to handle nested fragmented markers.
-    """
-
-    def __init__(self):
-        self.buffer = ""
-        self.stack = ["NORMAL"]
-        self.current_role = ""
-
-    @property
-    def state(self):
-        return self.stack[-1]
-
-    def _is_outputting(self) -> bool:
-        """True in plain text and inside a non-tool ChatML block; False inside a protocol block
-        or an echoed hint, and in the whitespace right after one."""
-        if self.state == "POST_BLOCK":
-            return False
-        return self.state == "NORMAL" or (self.state == "IN_BLOCK" and self.current_role != "tool")
-
-    def process(self, chunk: str) -> str:
-        self.buffer += chunk
-        output = []
-
-        while self.buffer:
-            if self.state == "IN_TAG_HEADER":
-                nl_idx = self.buffer.find("\n")
-                if nl_idx == -1:
-                    break
-
-                self.current_role = self.buffer[:nl_idx].strip().lower()
-                self.buffer = self.buffer[nl_idx + 1 :]
-                self.stack[-1] = "IN_BLOCK"
-                continue
-            if self.state == "POST_BLOCK":
-                stripped = self.buffer.lstrip()
-                if not stripped:
-                    break
-                self.buffer = stripped
-                self.stack[-1] = "NORMAL"
-
-            match = STREAM_MASTER_RE.search(self.buffer)
-            if not match:
-                if tail_match := STREAM_TAIL_RE.search(self.buffer):
-                    yield_len = len(self.buffer) - len(tail_match.group(0))
-                    if yield_len > 0:
-                        if self._is_outputting():
-                            output.append(self.buffer[:yield_len])
-                        self.buffer = self.buffer[yield_len:]
-                else:
-                    if self._is_outputting():
-                        output.append(self.buffer)
-                    self.buffer = ""
-                break
-
-            start, end = match.span()
-            matched_group = match.lastgroup
-            pre_text = self.buffer[:start]
-
-            if self._is_outputting():
-                output.append(pre_text)
-
-            if matched_group and matched_group.endswith("_START"):
-                m_type = matched_group.split("_")[0]
-                if m_type == "TAG":
-                    self.stack.append("IN_TAG_HEADER")
-                else:
-                    self.stack.append(f"IN_{m_type}")
-            elif matched_group in ("PROTOCOL_EXIT", "TAG_EXIT", "HINT_EXIT"):
-                if len(self.stack) > 1:
-                    self.stack.pop()
-                else:
-                    self.stack = ["NORMAL"]
-
-                if self.state == "NORMAL" and matched_group in (
-                    "PROTOCOL_EXIT",
-                    "HINT_EXIT",
-                ):
-                    self.stack[-1] = "POST_BLOCK"
-
-                if self.state in ("NORMAL", "POST_BLOCK"):
-                    self.current_role = ""
-
-            self.buffer = self.buffer[end:]
-
-        return "".join(output)
-
-    def flush(self) -> str:
-        """Release remaining buffer content and perform final cleanup at stream end."""
-        if not self._is_outputting():
-            return ""
-        res = self.buffer
-        if tail_match := STREAM_FLUSH_TAIL_RE.search(res):
-            res = res[: -len(tail_match.group(0))]
-        return strip_system_hints(res)
-
-
-def _image_generation_call(data: ProcessedImageData) -> ImageGenerationCall:
-    """A downloaded image as a Responses output item."""
-    b64, width, height, name, _ = data
-    return ImageGenerationCall(
-        id=Path(name).stem,
-        result=b64,
-        output_format=Path(name).suffix.lstrip("."),
-        size=f"{width}x{height}" if width and height else None,
-    )
-
-
-def _unsent_tail(final: str | None, sent: str) -> str:
-    """What the final chunk carries beyond the deltas added up so far.
-
-    The rest is sent on, so that what gets validated and stored is what the client received.
-    "" when there is nothing more, or when the final text does not continue what was sent.
-    """
-    if final and len(final) > len(sent) and final.startswith(sent):
-        return final[len(sent) :]
-    return ""
-
-
-@dataclass
-class _Streamed:
-    """The text and thoughts a stream has added up, hidden parts included."""
-
-    text: str = ""
-    thoughts: str = ""
-
-
-async def _visible_deltas(
-    generator: AsyncGenerator[ModelOutput],
-    streamed: _Streamed,
-    downloads: _Downloads,
-    forward_text: bool,
-) -> AsyncGenerator[tuple[bool, str]]:
-    """The deltas a stream shows, as (is_thought, delta), adding up everything in `streamed` and
-    starting the downloads each chunk mentions.
-
-    Text goes through the stream filter, and is only added up when `forward_text` is False. The
-    final chunk's own text and thoughts are then reconciled with the deltas, and what the filter
-    held back is released.
-    """
-    suppressor = StreamingOutputFilter()
-    last: ModelOutput | None = None
-    async for chunk in generator:
-        last = chunk
-        downloads.add(chunk)
-        if delta := chunk.thoughts_delta:
-            streamed.thoughts += delta
-            yield True, delta
-        if delta := chunk.text_delta:
-            streamed.text += delta
-            if forward_text and (visible := suppressor.process(delta)):
-                yield False, visible
-    if last is not None:
-        if tail := _unsent_tail(last.thoughts, streamed.thoughts):
-            streamed.thoughts += tail
-            yield True, tail
-        if tail := _unsent_tail(last.text, streamed.text):
-            streamed.text += tail
-            if forward_text and (visible := suppressor.process(tail)):
-                yield False, visible
-    if forward_text and (held_back := suppressor.flush()):
-        yield False, held_back
-
-
-def _sse_error(
-    message: str, error_type: str, param: str | None = None, code: str | None = None
-) -> str:
-    """Render a Chat Completions SSE error frame followed by the stream terminator.
-
-    The status line is already committed by the time these fire, so the terminator is the only
-    way left to tell a client the stream ended on purpose rather than being cut off.
-    """
-    payload = {"error": {"message": message, "type": error_type, "param": param, "code": code}}
-    return f"data: {orjson.dumps(payload).decode('utf-8')}\n\ndata: [DONE]\n\n"
-
-
-def _create_real_streaming_response(
-    sent: _Sent,
-    completion_id: str,
-    created_time: int,
-    model_name: str,
-    base_url: str,
-    structured_requirement: StructuredOutputRequirement | None = None,
-    tools: Sequence[Any] = (),
-    tool_choice: Any = None,
-) -> StreamingResponse:
-    """The SSE stream of a Chat Completions reply; the conversation is stored once it completes."""
-
-    async def generate_stream():
-        streamed = _Streamed()
-        downloads = _Downloads(base_url)
-
-        def make_chunk(delta: dict, finish_reason: str | None = None, **fields: Any) -> str:
-            data = {
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created_time,
-                "model": model_name,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
-                **fields,
-            }
-            return f"data: {orjson.dumps(data).decode('utf-8')}\n\n"
-
-        try:
-            yield make_chunk({"role": "assistant", "content": ""})
-            try:
-                async for is_thought, delta in _visible_deltas(
-                    cast(AsyncGenerator[ModelOutput], sent.output),
-                    streamed,
-                    downloads,
-                    not structured_requirement,
-                ):
-                    yield make_chunk({"reasoning_content" if is_thought else "content": delta})
-            except Exception as e:
-                logger.error(f"Error during streaming: {e}")
-                yield _sse_error(f"Streaming error occurred: {e}", "server_error")
-                return
-
-            try:
-                _, visible_output, detected_tool_calls = process_llm_output(
-                    streamed.thoughts, streamed.text, structured_requirement, tools, tool_choice
-                )
-            except StructuredOutputValidationError as exc:
-                yield _sse_error(
-                    str(exc), "invalid_model_output", "response_format", "schema_validation_failed"
-                )
-                return
-            except ToolCallValidationError as exc:
-                yield _sse_error(str(exc), "invalid_model_output", "tools", "invalid_tool_call")
-                return
-            if choice_error := _tool_choice_failure(tool_choice, detected_tool_calls):
-                yield _sse_error(
-                    choice_error, "invalid_model_output", "tool_choice", "required_tool_missing"
-                )
-                return
-            if structured_requirement and visible_output:
-                yield make_chunk({"content": visible_output})
-
-            storage_output = visible_output  # plus the links to generated files, sent next
-            async for shown in downloads.as_completed():
-                if shown is None:
-                    yield ": ping\n\n"
-                    continue
-                storage_output += f"\n\n{shown[0]}"
-                yield make_chunk({"content": f"\n\n{shown[0]}"})
-
-            for idx, call in enumerate(detected_tool_calls):
-                function = {"name": call.function.name, "arguments": call.function.arguments}
-                yield make_chunk(
-                    {
-                        "tool_calls": [
-                            {"index": idx, "id": call.id, "type": "function", "function": function}
-                        ]
-                    }
-                )
-
-            p_tok, c_tok, t_tok, r_tok = calculate_usage(
-                sent.prepared, storage_output, detected_tool_calls, streamed.thoughts
-            )
-            usage = CompletionUsage(
-                prompt_tokens=p_tok,
-                completion_tokens=c_tok,
-                total_tokens=t_tok,
-                completion_tokens_details={"reasoning_tokens": r_tok},
-            )
-            sent.persist(storage_output, detected_tool_calls)
-            yield make_chunk(
-                {}, "tool_calls" if detected_tool_calls else "stop", usage=dump_model(usage)
-            )
-            yield "data: [DONE]\n\n"
-        finally:
-            await downloads.cancel()
-
-    return StreamingResponse(generate_stream(), media_type="text/event-stream")
-
-
-def _create_responses_real_streaming_response(
-    sent: _Sent,
-    response_id: str,
-    created_time: int,
-    request: ResponseCreateRequest,
-    base_url: str,
-    structured_requirement: StructuredOutputRequirement | None = None,
-    has_image_tool: bool = False,
-    tools: Sequence[FunctionTool] = (),
-) -> StreamingResponse:
-    """The event stream of a Responses reply; the conversation is stored once it completes."""
-    base_event = {
-        "id": response_id,
-        "object": "response",
-        "created_at": created_time,
-        "model": request.model,
-    }
-
-    async def generate_stream():
-        seq = 0
-
-        def make_event(etype: str, fields: dict) -> str:
-            nonlocal seq
-            data = {**base_event, "type": etype, **fields, "sequence_number": seq}
-            seq += 1
-            return f"event: {etype}\ndata: {orjson.dumps(data).decode()}\n\n"
-
-        downloads = _Downloads(base_url)
-
-        try:
-            yield make_event(
-                "response.created",
-                {
-                    "response": {
-                        **base_event,
-                        "status": "in_progress",
-                        "metadata": request.metadata or {},
-                        "input": None,
-                        **_echoed_tools(request),
-                        "output": [],
-                        "usage": None,
-                    },
-                },
-            )
-            yield make_event(
-                "response.in_progress",
-                {
-                    "response": {
-                        **base_event,
-                        "status": "in_progress",
-                        "metadata": request.metadata or {},
-                        "output": [],
-                    },
-                },
-            )
-
-            streamed = _Streamed()
-            thought_item_id = f"rs_{uuid.uuid4().hex[:24]}"
-            message_item_id = f"msg_{uuid.uuid4().hex[:24]}"
-
-            thought_open, message_open = False, False
-            next_output_index = 0
-            thought_index = 0
-            message_index = 0
-            late_thoughts = ""  # arrived after the message began
-
-            def open_thought() -> list[str]:
-                """Events that start the reasoning item, unless one is open."""
-                nonlocal thought_open, thought_index, next_output_index
-                if thought_open:
-                    return []
-                thought_open = True
-                thought_index = next_output_index
-                next_output_index += 1
-                return [
-                    make_event(
-                        "response.output_item.added",
-                        {
-                            "output_index": thought_index,
-                            "item": dump_model(
-                                ResponseReasoningItem(
-                                    id=thought_item_id,
-                                    status="in_progress",
-                                    summary=[],
-                                )
-                            ),
-                        },
-                    ),
-                    make_event(
-                        "response.reasoning_summary_part.added",
-                        {
-                            "item_id": thought_item_id,
-                            "output_index": thought_index,
-                            "summary_index": 0,
-                            "part": dump_model(SummaryTextContent(text="")),
-                        },
-                    ),
-                ]
-
-            def thought_delta(delta: str) -> str:
-                return make_event(
-                    "response.reasoning_summary_text.delta",
-                    {
-                        "item_id": thought_item_id,
-                        "output_index": thought_index,
-                        "summary_index": 0,
-                        "delta": delta,
-                    },
-                )
-
-            def close_thought(text: str) -> list[str]:
-                """Events that finish the reasoning item, if one is open, with its whole text."""
-                nonlocal thought_open
-                if not thought_open:
-                    return []
-                thought_open = False
-                return [
-                    make_event(
-                        "response.reasoning_summary_text.done",
-                        {
-                            "item_id": thought_item_id,
-                            "output_index": thought_index,
-                            "summary_index": 0,
-                            "text": text,
-                        },
-                    ),
-                    make_event(
-                        "response.reasoning_summary_part.done",
-                        {
-                            "item_id": thought_item_id,
-                            "output_index": thought_index,
-                            "summary_index": 0,
-                            "part": dump_model(SummaryTextContent(text=text)),
-                        },
-                    ),
-                    make_event(
-                        "response.output_item.done",
-                        {
-                            "output_index": thought_index,
-                            "item": dump_model(
-                                ResponseReasoningItem(
-                                    id=thought_item_id,
-                                    status="completed",
-                                    summary=[SummaryTextContent(text=text)],
-                                )
-                            ),
-                        },
-                    ),
-                ]
-
-            def open_message() -> list[str]:
-                """Events that start the assistant message, unless it is open."""
-                nonlocal message_open, message_index, next_output_index
-                if message_open:
-                    return []
-                message_open = True
-                message_index = next_output_index
-                next_output_index += 1
-                return [
-                    make_event(
-                        "response.output_item.added",
-                        {
-                            "output_index": message_index,
-                            "item": dump_model(
-                                ResponseOutputMessage(
-                                    id=message_item_id,
-                                    status="in_progress",
-                                    role="assistant",
-                                    content=[],
-                                )
-                            ),
-                        },
-                    ),
-                    make_event(
-                        "response.content_part.added",
-                        {
-                            "item_id": message_item_id,
-                            "output_index": message_index,
-                            "content_index": 0,
-                            "part": dump_model(ResponseOutputText(text="")),
-                        },
-                    ),
-                ]
-
-            def text_delta(delta: str) -> str:
-                return make_event(
-                    "response.output_text.delta",
-                    {
-                        "item_id": message_item_id,
-                        "output_index": message_index,
-                        "content_index": 0,
-                        "delta": delta,
-                        "logprobs": [],
-                    },
-                )
-
-            try:
-                async for is_thought, delta in _visible_deltas(
-                    cast(AsyncGenerator[ModelOutput], sent.output),
-                    streamed,
-                    downloads,
-                    not structured_requirement,
-                ):
-                    if is_thought and message_open:
-                        # The reasoning item is finished; these follow the message in one of
-                        # their own, so that each item ends before the next begins.
-                        late_thoughts += delta
-                        continue
-                    # Whitespace before a tool call must not open a message; the final text is
-                    # stripped anyway.
-                    if not (is_thought or message_open) and not (delta := delta.lstrip()):
-                        continue
-                    for event in (
-                        open_thought()
-                        if is_thought
-                        else [*close_thought(streamed.thoughts), *open_message()]
-                    ):
-                        yield event
-                    yield thought_delta(delta) if is_thought else text_delta(delta)
-            except Exception as e:
-                logger.error(f"Error during streaming: {e}")
-                yield make_event(
-                    "error",
-                    {
-                        "error": {"message": f"Streaming error occurred: {e}"},
-                    },
-                )
-                return
-
-            for event in close_thought(streamed.thoughts):
-                yield event
-
-            try:
-                _, assistant_text, detected_tool_calls = process_llm_output(
-                    streamed.thoughts,
-                    streamed.text,
-                    structured_requirement,
-                    tools,
-                    request.tool_choice,
-                )
-            except StructuredOutputValidationError as exc:
-                yield make_event(
-                    "error",
-                    {
-                        "error": {
-                            "message": str(exc),
-                            "type": "invalid_model_output",
-                            "param": "text.format",
-                            "code": "schema_validation_failed",
-                        },
-                    },
-                )
-                return
-            except ToolCallValidationError as exc:
-                yield make_event(
-                    "error",
-                    {
-                        "error": {
-                            "message": str(exc),
-                            "type": "invalid_model_output",
-                            "param": "tools",
-                            "code": "invalid_tool_call",
-                        },
-                    },
-                )
-                return
-
-            if structured_requirement and assistant_text:
-                for event in open_message():
-                    yield event
-                yield text_delta(assistant_text)
-
-            image_items = []
-            async for shown in downloads.as_completed():
-                if shown is None:
-                    yield ": ping\n\n"
-                    continue
-                markdown, image = shown
-                if image:
-                    image_items.append(_image_generation_call(image))
-                for event in open_message():
-                    yield event
-                yield text_delta(f"\n\n{markdown}")
-                assistant_text += f"\n\n{markdown}"
-
-            if choice_error := _tool_choice_failure(
-                request.tool_choice,
-                detected_tool_calls,
-                has_images=bool(image_items),
-                has_image_tool=has_image_tool,
-            ):
-                yield make_event(
-                    "error",
-                    {
-                        "error": {
-                            "message": choice_error,
-                            "type": "invalid_model_output",
-                            "param": "tool_choice",
-                            "code": "required_tool_missing",
-                        },
-                    },
-                )
-                return
-            if message_open or not detected_tool_calls:  # an empty reply is still a message
-                for event in open_message():
-                    yield event
-
-            p_tok, c_tok, t_tok, r_tok = calculate_usage(
-                sent.prepared, assistant_text, detected_tool_calls, streamed.thoughts
-            )
-            usage = ResponseUsage(
-                input_tokens=p_tok,
-                output_tokens=c_tok,
-                total_tokens=t_tok,
-                output_tokens_details={"reasoning_tokens": r_tok},
-            )
-            payload = _create_responses_standard_payload(
-                response_id,
-                created_time,
-                detected_tool_calls,
-                image_items,
-                assistant_text if message_open else None,
-                usage,
-                request,
-                structured_requirement,
-                streamed.thoughts.removesuffix(late_thoughts),
-                message_item_id,
-                thought_item_id,
-            )
-            if message_open:
-                message = payload.output[message_index]
-                part = {
-                    "item_id": message_item_id,
-                    "output_index": message_index,
-                    "content_index": 0,
-                }
-                yield make_event("response.output_text.done", {**part, "text": assistant_text})
-                yield make_event(
-                    "response.content_part.done",
-                    {
-                        **part,
-                        "part": dump_model(ResponseOutputText(text=assistant_text)),
-                    },
-                )
-                yield make_event(
-                    "response.output_item.done",
-                    {"output_index": message_index, "item": dump_model(message)},
-                )
-            if late_thoughts:
-                thought_item_id = f"rs_{uuid.uuid4().hex[:24]}"
-                for event in [
-                    *open_thought(),
-                    thought_delta(late_thoughts),
-                    *close_thought(late_thoughts),
-                ]:
-                    yield event
-                summary = [SummaryTextContent(text=late_thoughts)]
-                payload.output.insert(
-                    thought_index,
-                    ResponseReasoningItem(id=thought_item_id, status="completed", summary=summary),
-                )
-            # The images and function calls, which follow the message, each opened and finished.
-            for index, item in enumerate(payload.output[next_output_index:], next_output_index):
-                for etype in ("response.output_item.added", "response.output_item.done"):
-                    yield make_event(etype, {"output_index": index, "item": dump_model(item)})
-
-            sent.persist(assistant_text, detected_tool_calls)
-
-            yield make_event(
-                "response.completed",
-                {
-                    "response": dump_model(payload),
-                },
-            )
-
-            yield "data: [DONE]\n\n"
-        finally:
-            await downloads.cancel()
-
-    return StreamingResponse(generate_stream(), media_type="text/event-stream")
 
 
 @router.get("/v1/models", response_model=ModelListResponse)
@@ -1722,7 +923,7 @@ async def create_chat_completion(
             completion_tokens_details={"reasoning_tokens": r_tok},
         ),
     )
-    sent.persist(visible_output, tool_calls)
+    await sent.persist(visible_output, tool_calls)
     return payload
 
 
@@ -1862,5 +1063,5 @@ async def create_response(
         structured_requirement,
         thoughts,
     )
-    sent.persist(assistant_text, tool_calls)
+    await sent.persist(assistant_text, tool_calls)
     return payload

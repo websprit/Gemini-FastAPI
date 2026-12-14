@@ -22,14 +22,21 @@ class HTTPSConfig(BaseModel):
 
 
 class ServerConfig(BaseModel):
-    host: str = Field(default="0.0.0.0", description="Server host address")
+    host: str = Field(default="127.0.0.1", description="Server host address")
     port: int = Field(default=8000, ge=1, le=65535, description="Server port number")
     api_key: str | None = Field(
         default=None,
-        description="API key for authentication, if set, will enable API key validation",
+        repr=False,
+        description="Primary API key, generated for local use if absent",
     )
+    admin_key: str | None = Field(default=None, repr=False)
+    secrets_dir: str = ".secrets"
+    requests_per_minute: int = Field(default=60, ge=1, le=60000)
+    max_concurrent: int = Field(default=16, ge=1, le=512)
+    per_client: int = Field(default=2, ge=1, le=64)
+    media_ttl: int = Field(default=900, ge=30, le=86400)
     max_request_body_bytes: int = Field(
-        default=256 * 1024 * 1024,
+        default=16 * 1024 * 1024,
         ge=0,
         description=(
             "Local HTTP body safety ceiling in bytes (0 disables it). This protects wrapper "
@@ -58,6 +65,7 @@ class GeminiClientSettings(BaseModel):
     id: str = Field(..., description="Unique identifier for the client")
     cookies: str | None = Field(
         default=None,
+        repr=False,
         description=(
             "Cookie header of a request to gemini.google.com from a signed-in browser. "
             "Without it the client runs as a guest"
@@ -75,7 +83,15 @@ class GeminiClientSettings(BaseModel):
         # Without it no one is signed in, and startup would fail with Google's refusal instead of
         # this. A header copied with its name, "Cookie: ...", lands here too.
         names = {pair.partition("=")[0].strip() for pair in (value or "").split(";")}
-        if value is not None and "__Secure-1PSID" not in names:
+        if value is not None and (
+            "__Secure-1PSID" not in names
+            or "\r" in value
+            or "\n" in value
+            or not any(
+                p.strip().startswith("__Secure-1PSID=") and p.partition("=")[2].strip()
+                for p in value.split(";")
+            )
+        ):
             raise ValueError("must be the value of a Cookie header that includes __Secure-1PSID")
         return value
 
@@ -164,11 +180,11 @@ class GeminiGemsConfig(BaseModel):
 
 class GeminiConfig(BaseModel):
     clients: list[GeminiClientSettings] = Field(
-        ..., description="List of Gemini client credential pairs"
+        default_factory=list, description="List of Gemini client credential pairs"
     )
     timeout: int = Field(default=450, ge=30, description="Request timeout in seconds")
     watchdog_timeout: int = Field(default=120, ge=30, description="Watchdog timeout in seconds")
-    auto_refresh: bool = Field(True, description="Enable auto-refresh for Gemini sessions")
+    auto_refresh: bool = Field(default=True, description="Enable auto-refresh for Gemini sessions")
     refresh_interval: int = Field(
         default=600,
         ge=60,
@@ -180,7 +196,9 @@ class GeminiConfig(BaseModel):
     close_delay: int = Field(
         default=900, ge=30, description="Inactivity delay in seconds before auto-closing"
     )
-    verbose: bool = Field(True, description="Enable verbose logging for Gemini API requests")
+    verbose: bool = Field(
+        default=False, description="Enable verbose logging for Gemini API requests"
+    )
     extended_thinking: bool = Field(
         default=False,
         description="Enable Gemini extended thinking mode for message generation",
@@ -203,6 +221,7 @@ class GeminiConfig(BaseModel):
     )
     auto_delete_ttl: int = Field(
         default=86400,
+        le=31536000,
         ge=60,
         description=(
             "Inactivity TTL in seconds applicable ONLY to conversations created with "
@@ -237,11 +256,11 @@ class GeminiConfig(BaseModel):
 
 
 class CORSConfig(BaseModel):
-    enabled: bool = Field(default=True, description="Enable CORS support")
+    enabled: bool = Field(default=False, description="Enable CORS support")
     allow_origins: list[str] = Field(
-        default=["*"], description="List of allowed origins for CORS requests"
+        default=[], description="List of allowed origins for CORS requests"
     )
-    allow_credentials: bool = Field(default=True, description="Allow credentials in CORS requests")
+    allow_credentials: bool = Field(default=False, description="Allow credentials in CORS requests")
     allow_methods: list[str] = Field(
         default=["*"], description="List of allowed HTTP methods for CORS requests"
     )
@@ -259,6 +278,7 @@ class StorageConfig(BaseModel):
         default="data/media",
         description="Path to the directory where generated media will be stored",
     )
+    media_max_bytes: int = Field(default=2 * 1024**3, ge=1)
     max_size: int = Field(
         default=1024**2 * 256,  # 256 MB
         ge=1,
@@ -266,6 +286,7 @@ class StorageConfig(BaseModel):
     )
     retention_days: int = Field(
         default=14,
+        le=3650,
         ge=0,
         description=(
             "Number of days to retain standard conversations in local LMDB before cleanup "
@@ -277,7 +298,7 @@ class StorageConfig(BaseModel):
 
 class LoggingConfig(BaseModel):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
-        default="DEBUG",
+        default="INFO",
         description="Logging level",
     )
 
@@ -293,7 +314,7 @@ class Config(BaseSettings):
         description="CORS configuration, allows cross-origin requests",
     )
 
-    gemini: GeminiConfig = Field(..., description="Gemini API configuration, must be set")
+    gemini: GeminiConfig = Field(default_factory=GeminiConfig)
 
     storage: StorageConfig = Field(
         default=StorageConfig(),
@@ -383,6 +404,8 @@ def initialize_config() -> Config:
             config.gemini.clients, env_clients_overrides
         )
 
+        if len({c.id for c in config.gemini.clients}) != len(config.gemini.clients):
+            raise ValueError("Client IDs must be unique")
         return config
     except ValidationError as e:
         # Not `str(e)`: it quotes each rejected value, and here those are cookies.

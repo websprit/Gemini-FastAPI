@@ -33,7 +33,6 @@ from app.server.chat import (
     _convert_responses_to_app_messages,
     _responses_response_format,
     _tool_choice_declaration_error,
-    _tool_choice_failure,
 )
 from app.server.gemini import (
     _gemini_structured_requirement,
@@ -41,6 +40,7 @@ from app.server.gemini import (
     _validate_gemini_request,
 )
 from app.server.media import _media_markdown
+from app.server.output import _tool_choice_failure
 from app.services.client import process_conversation
 from app.utils.helper import (
     SCHEMA_ADHERENCE_PROMPT,

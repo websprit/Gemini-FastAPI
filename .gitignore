@@ -13,3 +13,9 @@ __pycache__
 config.debug.yaml
 data/
 tmp/
+.secrets/
+cache/
+certs/
+*.cookie
+*.key
+config/local*.yaml

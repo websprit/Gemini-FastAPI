@@ -4,12 +4,22 @@
 
 Every option, with its default, is listed in [`config/config.yaml`](config/config.yaml). This page covers what its comments cannot.
 
+## Deployment and upgrades
+
+- Loopback is the default and CORS is off. Other binds require a random `CONFIG_SERVER__API_KEY` of at least 24 characters. Set a distinct `CONFIG_SERVER__ADMIN_KEY` to enable management. Require HTTPS for remote access, trust only your proxy’s forwarded headers and restrict `/admin` to the management network.
+- Protect `server.secrets_dir` (default `.secrets`) and the cookie cache. The console holds its key in page memory. Saved console settings in `control.json` override YAML and environment values for the editable subset. Save settings when no inference requests are active.
+- Keys have independent reuse and rate limits but share upstream Google accounts. Use separate deployments and accounts for stronger isolation. One worker per database. Default limits are 60 requests/minute per key, 16 concurrent requests overall, two per account, a 16 MiB request body, and ten remote attachments up to 20 MiB each and 40 MiB combined. Remote downloads pin DNS, disable redirects and ignore proxy environment variables. Restrict outbound network access separately.
+- New records use exact normalized history digests scoped by caller, account, mode and model. Prompts are omitted and the record payload is AES-GCM encrypted. Existing plaintext records expire under their previous retention rules. Protect queued deletion identifiers, regular media and credentials with volume encryption. Keep `storage.key` separately backed up.
+- Media publication is capped at 2 GiB by default. Signed links default to 900 seconds. Cleanup uses the currently selected policy for managed filenames only. Use dedicated directories. Temporary chat media is cached in RAM (64 MiB combined), with transient files during processing. Token counts remain estimates. Always authorize tool execution separately.
+
 ## Config file and environment variables
 
 The server reads `config/config.yaml`, or the file named by `CONFIG_PATH`. An environment variable named `CONFIG_` plus the path to a key, with `__` between levels, overrides that key:
 
 ```bash
-export CONFIG_SERVER__API_KEY="your-secure-api-key"
+export CONFIG_SERVER__API_KEY="$(openssl rand -hex 32)"
+export CONFIG_SERVER__ADMIN_KEY="$(openssl rand -hex 32)"
+export CONFIG_GEMINI__CLIENTS__0__ID=work
 export CONFIG_GEMINI__CLIENTS__0__COOKIES='your-cookie-header'
 export CONFIG_GEMINI__CLIENTS__0__PROXY="socks5://127.0.0.1:1080"
 export CONFIG_GEMINI__CHAT_MODE="auto_delete"
@@ -38,13 +48,13 @@ Each entry under `gemini.clients` is one Google account.
 | `temporary` | Never saved | Best effort |
 | `auto_delete` | Yes, then deleted once idle | Reliable |
 
-**`temporary`** uses Google's temporary chats. Google keeps one temporary chat open per account and may close it at any time without an error, so the reply can come back without the earlier context. The server continues only the most recent temporary chat and replays the full history into a new one otherwise. The input limit is also lower. Prefer another mode for long conversations.
+**`temporary`** opens a fresh temporary chat without local conversation persistence. Include all previous turns with each request.
 
 **`auto_delete`** uses normal chats and removes them from both the Google account and the local store after `gemini.auto_delete_ttl` seconds without a request (default `86400`, minimum `60`).
 
 - Only chats the server opened in this mode are deleted. Chats from other modes, and everything else in the account, are left alone.
 - Deletion runs on a periodic pass, every half TTL (between one minute and six hours), so a chat can outlive its TTL by up to one interval.
-- A deletion that fails, for example while the account is signed out, is retried on later passes and abandoned with an error in the log after five attempts.
+- After five failed deletions the record is held for operator retry in the console.
 - Generated media expires on the same TTL.
 
 After `chat_mode` changes, stored chats from the other side of the `auto_delete` boundary are not continued. Their history is replayed into a new chat, and chats opened under `auto_delete` are still deleted on schedule.
@@ -54,8 +64,8 @@ After `chat_mode` changes, stored chats from the other side of the `auto_delete`
 A client configured without `cookies` is a guest. A guest can answer text prompts only: it cannot upload files, cannot choose a model, and keeps no history.
 
 - Clients with an account are preferred. A guest receives requests only when none of them is available, and a request that needs an upload fails with `503` if only guests remain.
-- A client configured with cookies never runs as a guest. When Google no longer accepts its cookies, at startup or later, because they expired or could not be refreshed, the error is logged and the client stops serving. A request it was handling gets `503`. Each later request that would use it first tries to restart it; while Google rejects its cookies, the request goes to another client, or gets `503` if none is left. New cookies take effect after a restart of the server.
-- At startup, the server stops if no client starts.
+- A client configured with cookies never runs as a guest. When Google no longer accepts its cookies, at startup or later, because they expired or could not be refreshed, the error is logged and the client stops serving. A request it was handling gets `503`. Each later request that would use it first tries to restart it; while Google rejects its cookies, the request goes to another client, or gets `503` if none is left. Restart the server after changing cookies in YAML or environment variables. For console-managed accounts, use **更新凭证** to apply a verified replacement immediately. Disable request body logging for admin routes on your reverse proxy.
+- Without an available account, the console remains reachable and readiness defaults to 503.
 - `/health` reports a client as unhealthy when it is not running, or when it was configured with cookies and Google no longer accepts them. A guest is healthy while it runs. `gemini.guest_mode` sets when unhealthy clients turn into HTTP 503:
 
 | `guest_mode` | `/health` returns 503 when |

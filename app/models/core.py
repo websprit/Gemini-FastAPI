@@ -71,6 +71,8 @@ class AppMessage(BaseModel):
 
 
 class ConversationInStore(BaseModel):
+    record_key: str | None = None
+    fuzzy_key: str | None = None
     created_at: datetime | None = Field(default=None)
     updated_at: datetime | None = Field(default=None)
     model: str = Field(..., description="Model used for the conversation")

@@ -9,7 +9,7 @@ from app.utils.config import GuestMode
 router = APIRouter()
 
 
-@router.get("/health", response_model=HealthCheckResponse)
+@router.get("/health", response_model=HealthCheckResponse, response_model_include={"ok"})
 async def health_check(response: Response):
     pool = GeminiClientPool()
     db = LMDBConversationStore()
@@ -20,7 +20,7 @@ async def health_check(response: Response):
         down_clients = [client_id for client_id, status in client_status.items() if not status]
         logger.warning(f"One or more Gemini clients are unhealthy: {', '.join(down_clients)}")
 
-    if not stat:
+    if not stat or stat.get("write_failed") or stat.get("used_percent", 0) >= 99:
         logger.error("Failed to retrieve LMDB conversation store stats")
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return HealthCheckResponse(
@@ -35,7 +35,7 @@ async def health_check(response: Response):
         clients_unavailable = guest_mode == GuestMode.ADAPTIVE and not any(client_status.values())
         client_error = "No usable Gemini client is available"
 
-    if clients_unavailable:
+    if clients_unavailable or not client_status:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return HealthCheckResponse(
             ok=False,

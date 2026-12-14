@@ -313,9 +313,9 @@ def test_cleanup_expired_media_with_ttl_seconds(tmp_path, monkeypatch):
     from app.server import media
 
     monkeypatch.setattr(media, "MEDIA_STORE_DIR", tmp_path)
-    old_file = tmp_path / "old.png"
+    old_file = tmp_path / ("img_" + "a" * 32 + ".png")
     old_file.write_text("old")
-    new_file = tmp_path / "new.png"
+    new_file = tmp_path / ("img_" + "b" * 32 + ".png")
     new_file.write_text("new")
 
     past = time.time() - 7200
@@ -328,9 +328,9 @@ def test_cleanup_expired_media_with_ttl_seconds(tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_pool_delete_chat_missing_client_acknowledges():
+async def test_pool_delete_chat_missing_client_preserves_retry():
     from app.services.pool import GeminiClientPool
 
     pool = GeminiClientPool()
     res = await pool.delete_chat("non_existent_client_id_xyz", "cid_123")
-    assert res is True
+    assert res is False

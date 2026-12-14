@@ -134,3 +134,28 @@ def test_a_data_url_is_decoded_locally(download, tmp_path):
 
     assert (saved.read_bytes(), saved.suffix) == (b"hello", ".png")
     assert download.opened == 0
+
+
+def test_download_pins_validated_address_and_rejects_redirects(tmp_path, monkeypatch):
+    seen = {}
+
+    class Redirect:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        async def get(self, url, content_callback):
+            return type("RedirectResponse", (), {"status_code": 302})()
+
+    monkeypatch.setattr(helper.requests, "AsyncSession", Redirect)
+    with pytest.raises(ValueError, match="redirects"):
+        asyncio.run(save_url_to_tempfile("https://example.com:8443/photo.png", tmp_path))
+    assert seen["allow_redirects"] is False
+    assert seen["curl_options"][helper.CurlOpt.RESOLVE] == [f"example.com:8443:{PUBLIC}"]
+    assert seen["curl_options"][helper.CurlOpt.PROXY] == ""
+    assert not list(tmp_path.iterdir())

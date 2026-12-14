@@ -14,6 +14,7 @@ from gemini_webapi.types import Candidate, GeneratedVideo, Image, ModelOutput
 
 from app.main import create_app
 from app.server import chat, gemini, media
+from app.services import access
 from app.services.lmdb import LMDBConversationStore
 from app.utils import g_config
 from app.utils.config import GeminiClientSettings, GeminiGemPolicyMode
@@ -26,6 +27,7 @@ MODEL = "gemini-test"
 def _one_configured_client(monkeypatch):
     """Stored chats are looked up per configured client id, so pin the ids rather than read them
     from whatever config.yaml and the environment hold."""
+    monkeypatch.setattr(access, "windows", {})
     monkeypatch.setattr(g_config.gemini, "clients", [GeminiClientSettings(id=CLIENT_ID)])
 
 
@@ -133,6 +135,15 @@ def api(tmp_path, monkeypatch) -> Iterator[SimpleNamespace]:
     client = _Client(upstream)
 
     class _Pool:
+        @property
+        def clients(self):
+            return [
+                SimpleNamespace(
+                    is_healthy=lambda: True,
+                    list_models=lambda: [SimpleNamespace(model_name=MODEL, is_available=True)],
+                )
+            ]
+
         async def acquire(self, client_id: str | None = None, require_account: bool = False):
             return client
 
@@ -160,10 +171,15 @@ def api(tmp_path, monkeypatch) -> Iterator[SimpleNamespace]:
     monkeypatch.setattr(Image, "save", save_image)
     monkeypatch.setattr(GeneratedVideo, "save", save_video)
     monkeypatch.setattr(media, "MEDIA_STORE_DIR", tmp_path / "media")
-    monkeypatch.setattr(g_config.server, "api_key", None)
+    monkeypatch.setattr(g_config.server, "api_key", "test-key")
     # No `with`: the lifespan would log in to Google.
     http = TestClient(create_app(), raise_server_exceptions=False)
+
+    def post(url, **kwargs):
+        kwargs.setdefault("headers", {"Authorization": "Bearer test-key"})
+        return http.post(url, **kwargs)
+
     try:
-        yield SimpleNamespace(post=http.post, get=http.get, upstream=upstream, store=store)
+        yield SimpleNamespace(post=post, get=http.get, upstream=upstream, store=store, http=http)
     finally:
         store.close()

@@ -1,4 +1,3 @@
-import hmac
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -7,11 +6,12 @@ from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette._utils import get_route_path
 from starlette.datastructures import Headers, QueryParams
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.utils import g_config
+from app.services import access
 
 
 class GoogleClientsOnV1Middleware:
@@ -25,12 +25,12 @@ class GoogleClientsOnV1Middleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        path = scope["path"] if scope["type"] == "http" else ""
+        path = get_route_path(scope) if scope["type"] == "http" else ""
         if (path == "/v1/models" or path.startswith("/v1/models/")) and (
             "x-goog-api-key" in Headers(scope=scope) or "key" in QueryParams(scope["query_string"])
         ):
             # In place: Starlette answers an unhandled error outside this middleware, from this scope.
-            scope["path"] = "/v1beta" + path.removeprefix("/v1")
+            scope["path"] = scope["path"][: -len(path)] + "/v1beta" + path.removeprefix("/v1")
         await self.app(scope, receive, send)
 
 
@@ -139,11 +139,16 @@ def add_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError):
         """A malformed request is a 400 in both APIs, not FastAPI's 422."""
-        return error_response(request.url.path, 400, f"Invalid request: {exc.errors() or exc}")
+        return error_response(
+            request.url.path,
+            400,
+            "Invalid request: "
+            + ", ".join(str(e["loc"]) + " " + e["type"] for e in exc.errors()[:5]),
+        )
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception):
-        return error_response(request.url.path, 500, str(exc))
+        return error_response(request.url.path, 500, "Internal server error")
 
 
 def get_temp_dir():
@@ -152,14 +157,7 @@ def get_temp_dir():
 
 
 def _check_api_key(api_key: str | None) -> None:
-    """Let a request through if it carries the configured key, or if none is configured."""
-    expected = g_config.server.api_key
-    if not expected:
-        return
-    if api_key is None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing API key")
-    if not hmac.compare_digest(api_key.encode(), expected.encode()):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Wrong API key")
+    access.identity(api_key)
 
 
 def _bearer_token(request: Request) -> str | None:
@@ -183,3 +181,33 @@ def verify_gemini_api_key(request: Request) -> None:
         or request.query_params.get("key")
         or _bearer_token(request)
     )
+
+
+class AdmissionMiddleware:
+    """Authenticate before FastAPI reads JSON. Release leases after the last SSE frame."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http" or not get_route_path(scope).startswith(("/v1/", "/v1beta/")):
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        key = _bearer_token(request)
+        if get_route_path(scope).startswith("/v1beta/"):
+            key = request.headers.get("x-goog-api-key") or request.query_params.get("key") or key
+        try:
+            lease = access.admit(access.identity(key))
+        except HTTPException as exc:
+            response = error_response(get_route_path(scope), exc.status_code, exc.detail)
+            if exc.status_code == 429:
+                response.headers["Retry-After"] = "60"
+            await response(scope, receive, send)
+            return
+        token = access.current.set(lease)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            access.finish(lease)
+            access.current.reset(token)

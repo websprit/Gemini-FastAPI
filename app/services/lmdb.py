@@ -1,4 +1,5 @@
 import hashlib
+import os
 import string
 from collections.abc import Mapping
 from contextlib import suppress
@@ -8,6 +9,7 @@ from typing import Any, Self, cast
 
 import lmdb
 import orjson
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from lmdb import Environment, Error, Transaction
 from loguru import logger
 
@@ -23,6 +25,8 @@ from app.utils.helper import (
     unescape_text,
 )
 from app.utils.singleton import Singleton
+
+from . import access, control
 
 _VOLATILE_TRANS_TABLE = str.maketrans("", "", string.whitespace + string.punctuation)
 
@@ -125,13 +129,20 @@ def _hash_message(message: AppMessage, fuzzy: bool = False) -> str:
     return hashlib.sha256(message_bytes).hexdigest()
 
 
+def _seed(client_id: str, model: str):
+    scope = access.current.get()
+    if scope:
+        return hashlib.sha256(
+            orjson.dumps([scope.owner, client_id, model, g_config.gemini.chat_mode])
+        )
+    return hashlib.sha256((client_id + model).encode())
+
+
 def _hash_conversation(
     client_id: str, model: str, messages: list[AppMessage], fuzzy: bool = False
 ) -> str:
     """Generate a hash for a list of messages and model name, tied to a specific client_id."""
-    combined_hash = hashlib.sha256()
-    combined_hash.update((client_id or "").encode("utf-8"))
-    combined_hash.update((model or "").encode("utf-8"))
+    combined_hash = _seed(client_id, model)
     for message in messages:
         message_hash = _hash_message(message, fuzzy=fuzzy)
         combined_hash.update(message_hash.encode("utf-8"))
@@ -150,10 +161,11 @@ class LMDBConversationStore(metaclass=Singleton):
     # under retention.
     INDEX_VERSION = "v3"
     FUZZY_LOOKUP_PREFIX = f"fuzzy:{INDEX_VERSION}:"
+    FAILED_PREFIX = "failed_del:"
     PENDING_DELETE_PREFIX = "pending_del:"
     MAX_REMOTE_DELETION_ATTEMPTS = 5
     _INDEX_NAMESPACES = ("hash:", "fuzzy:")
-    _INTERNAL_NAMESPACES = ("hash:", "fuzzy:", "meta:", "pending_del:")
+    _INTERNAL_NAMESPACES = ("hash:", "fuzzy:", "meta:", "pending_del:", "failed_del:")
     _INDEX_VERSION_KEY = "meta:index_version"
 
     @classmethod
@@ -183,7 +195,40 @@ class LMDBConversationStore(metaclass=Singleton):
             readahead=False,
             meminit=False,
         )
+        self.write_failed = False
+        self.failures = 0
+        secret = control.storage_key
+        keyfile = control.directory() / "storage.key"
+        if not secret and keyfile.exists() and db_path:
+            # An offline maintenance command, using the same secret directory as run.py.
+            with self._env.begin() as txn:
+                if txn.get(b"meta:storage_key"):
+                    secret = bytes.fromhex(keyfile.read_text().strip())
+        self.cipher = AESGCM(secret) if secret else None
+        marker = b"meta:storage_key"
+        with self._env.begin(write=True) as txn:
+            if check := txn.get(marker):
+                try:
+                    if self._decode(marker, bytes(check)) != b"ok":
+                        raise ValueError
+                except Exception as exc:
+                    raise RuntimeError("Missing or incorrect storage key") from exc
+            elif self.cipher:
+                txn.put(marker, self._encode(marker, b"ok"))
         logger.info(f"LMDB environment initialized at {path}")
+
+    def _encode(self, key: bytes, data: bytes) -> bytes:
+        if not self.cipher:
+            return data
+        nonce = os.urandom(12)
+        return b"GFA1" + nonce + self.cipher.encrypt(nonce, data, key)
+
+    def _decode(self, key: bytes, data: bytes) -> bytes:
+        if not data.startswith(b"GFA1"):
+            return data
+        if not self.cipher:
+            raise ValueError("Missing storage key")
+        return self.cipher.decrypt(data[4:16], data[16:], key)
 
     def _update_index(self, txn: Transaction, fuzzy_hash: str, storage_key: str, add: bool) -> None:
         """Add a conversation to, or remove it from, those listed under its fuzzy hash."""
@@ -221,21 +266,65 @@ class LMDBConversationStore(metaclass=Singleton):
             created_at=now,
             updated_at=now,
         )
-        # A conversation is stored under its exact hash, and listed under its fuzzy one.
         storage_key = _hash_conversation(conv.client_id, conv.model, conv.messages)
-        fuzzy_hash = _hash_conversation(conv.client_id, conv.model, conv.messages, fuzzy=True)
-        value = orjson.dumps(conv.model_dump(mode="json"))
-        with self._env.begin(write=True) as txn:
-            txn.put(storage_key.encode("utf-8"), value, overwrite=True)
-            self._update_index(txn, fuzzy_hash, storage_key, add=True)
-        logger.debug(f"Stored {len(conv.messages)} messages with key: {storage_key[:12]}")
+        # The legacy fuzzy index is only available to offline store callers.
+        fuzzy_hash = (
+            None
+            if access.current.get()
+            else _hash_conversation(conv.client_id, conv.model, conv.messages, fuzzy=True)
+        )
+        # A prefix digest and upstream metadata suffice for reuse. Do not write prompts.
+        conv.record_key = storage_key
+        conv.fuzzy_key = fuzzy_hash
+        conv.messages = []
+        key = storage_key.encode()
+        value = self._encode(key, orjson.dumps(conv.model_dump(mode="json")))
+        try:
+            with self._env.begin(write=True) as txn:
+                txn.put(key, value)
+                if fuzzy_hash:
+                    self._update_index(txn, fuzzy_hash, storage_key, add=True)
+            self.write_failed = False
+        except Exception:
+            self.write_failed = True
+            self.failures += 1
+            raise
+
+    def longest_prefix(
+        self, model: str, messages: list[AppMessage]
+    ) -> tuple[ConversationInStore, int] | None:
+        """Digest each message once. A running digest per account avoids rehashing prefixes."""
+        ids = [c.id for c in g_config.gemini.clients if c.id not in control.state.disabled]
+        ids.extend(name for name, enabled in control.state.accounts.items() if enabled)
+        states = [_seed(cid, model) for cid in ids]
+        best = None
+        with self._env.begin() as txn:
+            for end, msg in enumerate(messages, 1):
+                piece = _hash_message(msg).encode()
+                for state in states:
+                    state.update(piece)
+                if end < 2 or msg.role not in {"assistant", "system", "tool"}:
+                    continue
+                for state in states:
+                    key = state.hexdigest().encode()
+                    if data := txn.get(key):
+                        best = (key, bytes(data), end)
+                        break
+        if best:
+            key, data, end = best
+            return ConversationInStore.model_validate_json(self._decode(key, data)), end
+        return None
 
     def get(self, key: str) -> ConversationInStore | None:
         """The conversation stored under this key, or None if there is none or it is unreadable."""
         try:
             with self._env.begin() as txn:
                 data = txn.get(key.encode("utf-8"))
-                return ConversationInStore.model_validate(orjson.loads(data)) if data else None
+                return (
+                    ConversationInStore.model_validate_json(self._decode(key.encode(), bytes(data)))
+                    if data
+                    else None
+                )
         except Exception as e:
             logger.error(f"Failed to retrieve/parse messages with key {key[:12]}: {e}")
             return None
@@ -252,6 +341,8 @@ class LMDBConversationStore(metaclass=Singleton):
         for client in clients:
             if conv := self.get(_hash_conversation(client.id, model, messages)):
                 return conv
+        if access.current.get():
+            return None
         for client in clients:
             fuzzy_hash = _hash_conversation(client.id, model, messages, fuzzy=True)
             with self._env.begin() as txn:
@@ -268,7 +359,7 @@ class LMDBConversationStore(metaclass=Singleton):
         Used to drop metadata that Google has already invalidated, so the next request
         does not rediscover the same dead session and fail again.
         """
-        key = _hash_conversation(conv.client_id, conv.model, conv.messages)
+        key = conv.record_key or _hash_conversation(conv.client_id, conv.model, conv.messages)
         with self._env.begin(write=True) as txn:
             return self._delete_conversation(txn, key, conv)
 
@@ -276,8 +367,11 @@ class LMDBConversationStore(metaclass=Singleton):
         """Delete a conversation and its index entry; False if it was not stored."""
         if not txn.delete(key.encode("utf-8")):
             return False
-        fuzzy_hash = _hash_conversation(conv.client_id, conv.model, conv.messages, fuzzy=True)
-        self._update_index(txn, fuzzy_hash, key, add=False)
+        if conv.fuzzy_key or conv.messages:
+            fuzzy_hash = conv.fuzzy_key or _hash_conversation(
+                conv.client_id, conv.model, conv.messages, fuzzy=True
+            )
+            self._update_index(txn, fuzzy_hash, key, add=False)
         return True
 
     def _is_internal_key(self, key: str) -> bool:
@@ -361,7 +455,7 @@ class LMDBConversationStore(metaclass=Singleton):
             return False
 
     def record_pending_deletion_failure(self, cid: str) -> None:
-        """Count a failed remote deletion, and give up on it at MAX_REMOTE_DELETION_ATTEMPTS."""
+        """After repeated failures keep a recoverable record for operator retry."""
         key = f"{self.PENDING_DELETE_PREFIX}{cid}".encode()
         try:
             with self._env.begin(write=True) as txn:
@@ -372,13 +466,31 @@ class LMDBConversationStore(metaclass=Singleton):
                 if attempts < self.MAX_REMOTE_DELETION_ATTEMPTS:
                     txn.put(key, orjson.dumps({"client_id": client_id, "attempts": attempts}))
                     return
+                txn.put((self.FAILED_PREFIX + cid).encode(), client_id.encode())
                 txn.delete(key)
                 logger.error(
                     f"Remote deletion for chat {cid} (client {client_id}) failed "
-                    f"{attempts} times; dropped from pending queue."
+                    f"{attempts} times; held for manual retry."
                 )
         except Error as e:
             logger.error(f"Failed to update pending deletion for {cid}: {e}")
+
+    def failed_deletions(self, retry: bool = False) -> int:
+        prefix = self.FAILED_PREFIX.encode()
+        with self._env.begin(write=retry) as txn:
+            cur = txn.cursor()
+            if not cur.set_range(prefix):
+                return 0
+            rows = []
+            for key, val in cur:
+                if not key.startswith(prefix):
+                    break
+                rows.append((key, val))
+            if retry:
+                for key, val in rows:
+                    txn.put(self.PENDING_DELETE_PREFIX.encode() + key[len(prefix) :], val)
+                    txn.delete(key)
+            return len(rows)
 
     def cleanup_expired(self) -> tuple[int, list[tuple[str, str]]]:
         """Delete the conversations the configuration says are due.
@@ -413,13 +525,13 @@ class LMDBConversationStore(metaclass=Singleton):
         expired_entries: list[tuple[str, ConversationInStore, bool]] = []
         active_cids: set[str] = set()
 
-        with self._env.begin() as txn:
+        with self._env.begin(write=True) as txn:
             for key_bytes, value_bytes in txn.cursor():
                 key_str = bytes(key_bytes).decode("utf-8")
                 if self._is_internal_key(key_str):
                     continue
                 try:
-                    storage_data = orjson.loads(value_bytes)
+                    storage_data = orjson.loads(self._decode(bytes(key_bytes), bytes(value_bytes)))
                     timestamp = datetime.fromisoformat(storage_data["updated_at"])
                     is_auto_delete = storage_data.get("chat_mode") == ChatMode.AUTO_DELETE
                     cutoff = auto_delete_cutoff if is_auto_delete else normal_cutoff
@@ -431,20 +543,16 @@ class LMDBConversationStore(metaclass=Singleton):
                 except Exception as exc:
                     logger.warning(f"Failed to decode record for key {key_str}: {exc}")
 
-        if not expired_entries:
-            return 0, self.get_pending_deletions()
+            remote_to_stage: list[tuple[str, str]] = []
+            seen_remote_cids: set[str] = set()
+            for _, conv, is_auto_delete in expired_entries:
+                if is_auto_delete and conv.chat_scope is None:
+                    cid = cid_of(conv.metadata)
+                    if cid and cid not in active_cids and cid not in seen_remote_cids:
+                        seen_remote_cids.add(cid)
+                        remote_to_stage.append((conv.client_id, cid))
 
-        remote_to_stage: list[tuple[str, str]] = []
-        seen_remote_cids: set[str] = set()
-        for _, conv, is_auto_delete in expired_entries:
-            if is_auto_delete and conv.chat_scope is None:
-                cid = cid_of(conv.metadata)
-                if cid and cid not in active_cids and cid not in seen_remote_cids:
-                    seen_remote_cids.add(cid)
-                    remote_to_stage.append((conv.client_id, cid))
-
-        removed = 0
-        with self._env.begin(write=True) as txn:
+            removed = 0
             for key_str, conv, _ in expired_entries:
                 removed += self._delete_conversation(txn, key_str, conv)
             for client_id, cid in remote_to_stage:
@@ -462,7 +570,7 @@ class LMDBConversationStore(metaclass=Singleton):
     def clear(self) -> int:
         """Delete every conversation and index entry from the store."""
         with self._env.begin(write=True) as txn:
-            keys = [bytes(key) for key, _ in txn.cursor()]
+            keys = [bytes(key) for key, _ in txn.cursor() if key != b"meta:storage_key"]
             for key in keys:
                 txn.delete(key)
         return sum(not self._is_internal_key(key.decode("utf-8")) for key in keys)
@@ -470,7 +578,21 @@ class LMDBConversationStore(metaclass=Singleton):
     def stats(self) -> Mapping[str, Any]:
         """LMDB's statistics for the environment; {} when they cannot be read."""
         try:
-            return self._env.stat()
+            stats: dict[str, Any] = dict(self._env.stat())
+            info = self._env.info()
+            used = (
+                sum(stats[k] for k in ("branch_pages", "leaf_pages", "overflow_pages"))
+                * stats["psize"]
+            )
+            return {
+                **stats,
+                "used_percent": round(100 * used / info["map_size"], 2),
+                "used_bytes": used,
+                "max_bytes": info["map_size"],
+                "write_failed": self.write_failed,
+                "failures": self.failures,
+                "failed_deletions": self.failed_deletions(),
+            }
         except Error as e:
             logger.error(f"Failed to get database stats: {e}")
             return {}
