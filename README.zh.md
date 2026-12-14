@@ -80,6 +80,9 @@ docker run --rm -p 127.0.0.1:8000:8000 \
 | 接口 | 说明 |
 | --- | --- |
 | `GET /v1/models` | 已配置账号可以使用的模型。 |
+| `POST /v1/files` | 通过 multipart/form-data 上传一个文件，返回可复用的 `id`。 |
+| `GET /v1/files`、`GET /v1/files/{id}` | 列出当前密钥的文件或查询单个文件信息。 |
+| `GET /v1/files/{id}/content`、`DELETE /v1/files/{id}` | 下载或删除本地文件。 |
 | `POST /v1/chat/completions` | OpenAI Chat Completions：流式输出、工具调用、图片与文件输入、`response_format`。 |
 | `POST /v1/responses` | OpenAI Responses：流式输出、工具调用、图片与文件输入、图片生成、`text.format`。 |
 | `GET /v1beta/models`、`GET /v1beta/models/{model}` | Gemini 原生的模型列表。 |
@@ -90,12 +93,30 @@ docker run --rm -p 127.0.0.1:8000:8000 \
 
 所有模型和生成接口都要求调用密钥。优先使用 `Authorization: Bearer <key>` 或 Gemini 的 `x-goog-api-key`。为兼容 SDK 仍接受 Gemini 的 `key` 查询参数。以 Google 方式传入密钥的 `/v1/models…` 请求会由原生接口处理。媒体链接包含短期签名，持有链接即可访问，撤销相应调用密钥后链接也会失效。
 
+### 独立文件上传
+
+先上传，再用同一把调用密钥引用返回的 `id`。每次上传一个文件，支持 `purpose=user_data`（默认）、`assistants` 或 `vision`。上传只写入本机文件库。将文件用于对话时才转发给 Gemini，需有可用的已登录账号。文件默认保留 48 小时，可提前删除。删除本地文件不会撤回已发送给 Gemini 的内容。
+
+```bash
+BASE=http://127.0.0.1:8000/v1
+FILE_ID=$(curl -fsS "$BASE/files" -H "Authorization: Bearer $API_KEY" \
+  -F purpose=user_data -F file=@report.pdf | jq -r .id)
+curl -fsS "$BASE/chat/completions" -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --arg id "$FILE_ID" --arg model "$MODEL" \
+    '{model:$model,messages:[{role:"user",content:[{type:"text",text:"Summarize"},{type:"file",file:{file_id:$id}}]}]}')"
+```
+
+将示例中的 `$MODEL` 设为 `/v1/models` 返回的模型 ID。使用 `/v1/responses` 时，在消息的 `content` 数组中加入 `{"type":"input_file","file_id":"file-…"}`。图片也可使用 `input_image`。引用多个文件时，每个文件使用独立的内容项。
+
+默认按 [Gemini 网页端说明](https://support.google.com/gemini/answer/14903178?hl=zh-Hans) 设置每次最多 10 个附件，普通文件每个 100 MB，视频每个 2 GB。JSON 请求体另限 144 MiB，包含 Base64 开销。大文件建议使用独立上传。管理台「网关设置」可调低附件限制。
+
 ### 兼容性
 
 Gemini 网页端提供的控制项比本服务所模拟的 API 少。合法的请求不会因为某个无法转发的选项而被拒绝。
 
 - **会被忽略的选项。** `temperature`、`top_p`、输出 token 上限、`parallel_tool_calls`、Gemini 的 `generationConfig` 字段和安全设置都会被接受，但不产生任何效果。
-- **会被拒绝的输入。** 格式错误的请求，以及服务完全无法解析的内容：Files API 的 `file_id`、`cachedContent` 句柄，以及 `/v1/responses` 上用 `previous_response_id` 或 `conversation` 引用的前几轮对话。请把这几轮放在 `input` 中发送。
+- **会被拒绝的输入。** 格式错误的请求，以及服务完全无法解析的内容：其他服务签发的 `file_id`、`cachedContent` 句柄，以及 `/v1/responses` 上用 `previous_response_id` 或 `conversation` 引用的前几轮对话。请把这几轮放在 `input` 中发送。
 - **错误使用被调用 API 自己的格式**：OpenAI 接口为 `{"error": {"message", "type", "param", "code"}}`，Gemini 原生接口为 `{"error": {"code", "message", "status"}}`。格式错误的请求在两者上都返回 `400`。
 - **生成的视频和音频以链接形式返回**，在所有接口上都放在回复文本中。图片在 OpenAI 接口上同样是链接，其中 `/v1/responses` 还会为每张图片附带一个 `image_generation_call` 项；Gemini 原生接口则以 `inlineData` 分段返回图片。
 - **结构化输出是在提示词中提出要求**，再由服务在事后校验，因为 Gemini 网页端没有约束解码。

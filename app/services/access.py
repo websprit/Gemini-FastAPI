@@ -18,7 +18,6 @@ class RequestScope:
     model: str | None = None
     held: set[str] = field(default_factory=set)
     fetched: int = 0
-    attachments: int = 0
 
 
 current: ContextVar[RequestScope | None] = ContextVar("request_scope", default=None)

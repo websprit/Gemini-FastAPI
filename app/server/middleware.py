@@ -11,7 +11,7 @@ from starlette.datastructures import Headers, QueryParams
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.services import access
+from app.services import access, uploads
 
 
 class GoogleClientsOnV1Middleware:
@@ -45,13 +45,17 @@ class RequestBodyLimitMiddleware:
     def __init__(self, app: ASGIApp, max_body_bytes: int) -> None:
         self.app = app
         self.max_body_bytes = max_body_bytes
-        self.detail = (
-            f"Request body exceeds the wrapper safety ceiling of {max_body_bytes} bytes. "
-            "This is a local resource guard, not Gemini Web's upstream input limit."
-        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or self.max_body_bytes == 0:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = self.max_body_bytes
+        if scope["method"] == "POST" and get_route_path(scope) == "/v1/files":
+            # The multipart parser spools to disk. Reserve a small envelope for form fields.
+            limit = max(uploads.byte_limit(True), uploads.byte_limit(False)) + 65536
+        detail = f"Request body exceeds the wrapper safety ceiling of {limit} bytes."
+        if limit == 0:
             await self.app(scope, receive, send)
             return
 
@@ -68,10 +72,8 @@ class RequestBodyLimitMiddleware:
                 declared_size = int(content_length)
             except ValueError:
                 declared_size = 0
-            if declared_size > self.max_body_bytes:
-                response = error_response(
-                    scope["path"], status.HTTP_413_CONTENT_TOO_LARGE, self.detail
-                )
+            if declared_size > limit:
+                response = error_response(scope["path"], status.HTTP_413_CONTENT_TOO_LARGE, detail)
                 await response(scope, receive, send)
                 return
 
@@ -82,9 +84,9 @@ class RequestBodyLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_body_bytes:
+                if received > limit:
                     # Raised in the route, whose error handler answers it.
-                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, detail=self.detail)
+                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, detail=detail)
             return message
 
         await self.app(scope, limited_receive, send)

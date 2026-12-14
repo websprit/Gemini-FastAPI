@@ -80,6 +80,9 @@ The image excludes the checkout’s configuration. Mount `/app/config/config.yam
 | Endpoint | Description |
 | --- | --- |
 | `GET /v1/models` | Models the configured accounts can serve. |
+| `POST /v1/files` | Upload one multipart file and get a reusable ID. |
+| `GET /v1/files`, `GET /v1/files/{id}` | List the calling key’s files or retrieve metadata. |
+| `GET /v1/files/{id}/content`, `DELETE /v1/files/{id}` | Download or delete a local file. |
 | `POST /v1/chat/completions` | OpenAI Chat Completions: streaming, tools, image and file input, `response_format`. |
 | `POST /v1/responses` | OpenAI Responses: streaming, tools, image and file input, image generation, `text.format`. |
 | `GET /v1beta/models`, `GET /v1beta/models/{model}` | Gemini-native model listing. |
@@ -90,12 +93,30 @@ The image excludes the checkout’s configuration. Mount `/app/config/config.yam
 
 Model and generation endpoints require an API key. Prefer `Authorization: Bearer <key>` or the native `x-goog-api-key` header. Gemini also accepts the SDK’s `key` query parameter. Google-style authentication on `/v1/models…` selects the native routes. Signed media links grant access until expiry or revocation of the issuing API key.
 
+### Independent file uploads
+
+Upload one file per multipart request. Use the same API key to reference its returned `id`. Supported purposes are `user_data` (default), `assistants` and `vision`. The gateway stores files locally for 48 hours by default. It forwards them to Gemini when used in a prompt, which requires a signed-in account. Deleting a local file does not retract content already sent to Gemini.
+
+```bash
+BASE=http://127.0.0.1:8000/v1
+FILE_ID=$(curl -fsS "$BASE/files" -H "Authorization: Bearer $API_KEY" \
+  -F purpose=user_data -F file=@report.pdf | jq -r .id)
+curl -fsS "$BASE/chat/completions" -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --arg id "$FILE_ID" --arg model "$MODEL" \
+    '{model:$model,messages:[{role:"user",content:[{type:"text",text:"Summarize"},{type:"file",file:{file_id:$id}}]}]}')"
+```
+
+Set `$MODEL` to an ID from `/v1/models`. For `/v1/responses`, add `{"type":"input_file","file_id":"file-…"}` to the message content array. Images may also use `input_image`. Add one content item for each ID.
+
+Default limits follow [Gemini Apps](https://support.google.com/gemini/answer/14903178?hl=en) at up to ten attachments per prompt, 100 MB each or 2 GB per video. JSON requests have a separate 144 MiB ceiling including Base64 overhead. Prefer independent uploads for large inputs. The console can lower attachment limits.
+
 ### Compatibility
 
 Gemini Web offers fewer controls than the APIs this server imitates. A valid request is not rejected because of an option that cannot be forwarded.
 
 - **Ignored options.** `temperature`, `top_p`, output-token limits, `parallel_tool_calls`, Gemini `generationConfig` fields and safety settings are accepted and have no effect.
-- **Rejected input.** Malformed requests, and anything the server cannot resolve at all: a Files API `file_id`, a `cachedContent` handle, or earlier turns referenced by `previous_response_id` or `conversation` on `/v1/responses`. Send those turns in `input` instead.
+- **Rejected input.** Malformed requests, and anything the server cannot resolve at all: a `file_id` issued by another service, a `cachedContent` handle, or earlier turns referenced by `previous_response_id` or `conversation` on `/v1/responses`. Send those turns in `input` instead.
 - **Errors use the envelope of the API that was called**: `{"error": {"message", "type", "param", "code"}}` on the OpenAI endpoints, `{"error": {"code", "message", "status"}}` on the Gemini-native endpoints. A malformed request is a `400` on both.
 - **Generated videos and audio are returned as links** in the reply text on every endpoint. Images are links too on the OpenAI endpoints, where `/v1/responses` adds an `image_generation_call` item for each; the Gemini-native endpoints return them as `inlineData` parts instead.
 - **Structured output is requested in the prompt** and checked by the server afterwards, because Gemini Web has no constrained decoding.

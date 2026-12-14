@@ -8,7 +8,7 @@ Every option, with its default, is listed in [`config/config.yaml`](config/confi
 
 - Loopback is the default and CORS is off. Other binds require a random `CONFIG_SERVER__API_KEY` of at least 24 characters. Set a distinct `CONFIG_SERVER__ADMIN_KEY` to enable management. Require HTTPS for remote access, trust only your proxy’s forwarded headers and restrict `/admin` to the management network.
 - Protect `server.secrets_dir` (default `.secrets`) and the cookie cache. The console holds its key in page memory. Saved console settings in `control.json` override YAML and environment values for the editable subset. Save settings when no inference requests are active.
-- Keys have independent reuse and rate limits but share upstream Google accounts. Use separate deployments and accounts for stronger isolation. One worker per database. Default limits are 60 requests/minute per key, 16 concurrent requests overall, two per account, a 16 MiB request body, and ten remote attachments up to 20 MiB each and 40 MiB combined. Remote downloads pin DNS, disable redirects and ignore proxy environment variables. Restrict outbound network access separately.
+- Keys have independent reuse and rate limits but share upstream Google accounts. Use separate deployments and accounts for stronger isolation. One worker per database. Default limits are 60 requests/minute per key, 16 concurrent requests overall, two per account, a 144 MiB JSON request body and up to ten attachments per prompt. Remote downloads pin DNS, disable redirects and ignore proxy environment variables. Restrict outbound network access separately.
 - New records use exact normalized history digests scoped by caller, account, mode and model. Prompts are omitted and the record payload is AES-GCM encrypted. Existing plaintext records expire under their previous retention rules. Protect queued deletion identifiers, regular media and credentials with volume encryption. Keep `storage.key` separately backed up.
 - Media publication is capped at 2 GiB by default. Signed links default to 900 seconds. Cleanup uses the currently selected policy for managed filenames only. Use dedicated directories. Temporary chat media is cached in RAM (64 MiB combined), with transient files during processing. Token counts remain estimates. Always authorize tool execution separately.
 
@@ -58,6 +58,12 @@ Each entry under `gemini.clients` is one Google account.
 - Generated media expires on the same TTL.
 
 After `chat_mode` changes, stored chats from the other side of the `auto_delete` boundary are not continued. Their history is replayed into a new chat, and chats opened under `auto_delete` are still deleted on schedule.
+
+## File uploads
+
+- The console exposes `server.upload_file_mb`, `upload_video_mb`, `upload_max_files` and `upload_total_mb`. Defaults are 100 MB, 2,000 MB, 10 files and 20,000 MB combined, in decimal units. These are local ceilings. Account availability, video duration and context limits still apply. Video detection checks both extension and common container signatures.
+- `POST /v1/files` receives a single multipart file independently of `server.max_request_body_bytes`. Allow extra multipart overhead and transfer time at reverse proxies. The default timeout for remote URL fetches is 120 seconds.
+- Files are stored unencrypted under `storage.path/uploads` in API-key-specific private directories. Defaults are 40 GB globally (`storage.upload_store_bytes`), 10,000 files and a 48-hour lifetime (`storage.upload_ttl_hours`). Expired files are inaccessible and periodically removed. Reserve space for temporary files. Use encrypted volumes and keep this directory away from static routes.
 
 ## Guests and rejected cookies
 

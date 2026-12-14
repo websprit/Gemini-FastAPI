@@ -120,7 +120,9 @@ def test_a_download_is_saved_under_the_extension_of_its_content_type(
 def test_a_download_larger_than_the_cap_is_abandoned_and_leaves_no_file(
     download, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(helper, "MAX_REMOTE_FETCH_BYTES", 10)
+    from app.services import uploads
+
+    monkeypatch.setattr(uploads, "byte_limit", lambda video: 10)
     monkeypatch.setattr(download, "body", b"x" * 11)
 
     with pytest.raises(ValueError, match="exceeded 10 bytes"):

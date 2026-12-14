@@ -21,7 +21,16 @@ class HTTPSConfig(BaseModel):
     cert_file: str = Field(default="certs/fullchain.pem", description="SSL certificate file path")
 
 
-class ServerConfig(BaseModel):
+class UploadLimits(BaseModel):
+    """Decimal megabytes match the published Gemini Apps attachment sizes."""
+
+    upload_file_mb: int = Field(default=100, ge=1, le=100)
+    upload_video_mb: int = Field(default=2000, ge=1, le=2000)
+    upload_max_files: int = Field(default=10, ge=1, le=10)
+    upload_total_mb: int = Field(default=20000, ge=1, le=20000)
+
+
+class ServerConfig(UploadLimits):
     host: str = Field(default="127.0.0.1", description="Server host address")
     port: int = Field(default=8000, ge=1, le=65535, description="Server port number")
     api_key: str | None = Field(
@@ -36,7 +45,7 @@ class ServerConfig(BaseModel):
     per_client: int = Field(default=2, ge=1, le=64)
     media_ttl: int = Field(default=900, ge=30, le=86400)
     max_request_body_bytes: int = Field(
-        default=16 * 1024 * 1024,
+        default=144 * 1024 * 1024,
         ge=0,
         description=(
             "Local HTTP body safety ceiling in bytes (0 disables it). This protects wrapper "
@@ -244,7 +253,7 @@ class GeminiConfig(BaseModel):
         description="Allow server-side fetching of private/loopback URLs (SSRF risk; default blocks them)",
     )
     url_fetch_timeout: int = Field(
-        default=15,
+        default=120,
         ge=1,
         le=120,
         description="Timeout in seconds for server-side URL fetches",
@@ -279,6 +288,8 @@ class StorageConfig(BaseModel):
         description="Path to the directory where generated media will be stored",
     )
     media_max_bytes: int = Field(default=2 * 1024**3, ge=1)
+    upload_store_bytes: int = Field(default=40_000_000_000, ge=1)
+    upload_ttl_hours: int = Field(default=48, ge=1, le=720)
     max_size: int = Field(
         default=1024**2 * 256,  # 256 MB
         ge=1,

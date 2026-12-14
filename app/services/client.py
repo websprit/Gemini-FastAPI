@@ -8,6 +8,7 @@ from typing import Any
 
 import orjson
 from curl_cffi.requests import Cookies, Response
+from fastapi import HTTPException
 from gemini_webapi import GeminiClient
 from gemini_webapi.constants import GRPC, AccountStatus
 from gemini_webapi.exceptions import AuthError
@@ -23,6 +24,7 @@ from app.utils.helper import (
     save_url_to_tempfile,
 )
 
+from . import access, uploads
 from . import upstream as upstream
 from .policy_gems import extract_managed_last_used_at, touch_managed_description
 
@@ -288,6 +290,10 @@ async def _texts_and_files(
         if item.type == "text":
             if item.text or message.role == "tool":
                 texts.append(item.text or "")
+            continue
+        if item.file_id is not None:
+            _, path = await asyncio.to_thread(uploads.lookup, item.file_id)
+            files.append(path)
         elif item.type in ("image_url", "file") and item.url:
             files.append(await save_url_to_tempfile(item.url, tempdir))
         elif item.type in ("file", "input_audio") and item.file_data:
@@ -295,6 +301,13 @@ async def _texts_and_files(
             files.append(await save_file_to_tempfile(item.file_data, filename, tempdir))
         elif item.type in ("image_url", "file", "input_audio"):
             raise ValueError(f"{item.type} has neither a url nor data")
+        else:
+            continue
+        size = await asyncio.to_thread(uploads.check_path, Path(files[-1]))
+        if scope := access.current.get():
+            scope.fetched += size
+            if scope.fetched > g_config.server.upload_total_mb * uploads.MB:
+                raise HTTPException(413, "Total attachment size exceeded")
     return texts, files
 
 
@@ -331,6 +344,16 @@ async def process_conversation(
     """
     turns: list[str] = []
     files: list[str | Path | bytes | io.BytesIO] = []
+    count = sum(
+        item.type != "text"
+        for msg in messages
+        if isinstance(msg.content, list)
+        for item in msg.content
+    )
+    if count > g_config.server.upload_max_files:
+        raise HTTPException(413, "Too many attachments")
+    if scope := access.current.get():
+        scope.fetched = 0
     for is_tool, group in itertools.groupby(messages, key=lambda message: message.role == "tool"):
         prompts: list[str] = []
         for message in group:

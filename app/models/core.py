@@ -23,6 +23,7 @@ class AppContentItem(BaseModel):
     type: str
     text: str | None = None
     url: str | None = None
+    file_id: str | None = None
     file_data: str | bytes | None = Field(default=None, exclude=True)
     filename: str | None = None
     raw_data: dict[str, Any] | None = None
@@ -38,6 +39,9 @@ class AppContentItem(BaseModel):
         if self.content_digest:
             return self
 
+        if self.file_id:
+            self.content_digest = self.file_id
+            return self
         encoded = self.file_data
         if encoded is None and self.url and self.url.startswith("data:"):
             encoded = self.url.partition(",")[2]

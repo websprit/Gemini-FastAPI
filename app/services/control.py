@@ -9,7 +9,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.utils import g_config
-from app.utils.config import ChatMode, GuestMode
+from app.utils.config import ChatMode, GuestMode, UploadLimits
 
 from . import access
 
@@ -24,7 +24,7 @@ type Name = Annotated[str, Field(pattern=rf"^{SHORT_NAME}$")]
 type AccountID = Annotated[str, Field(pattern=ACCOUNT_PATTERN, max_length=ACCOUNT_MAX_LENGTH)]
 
 
-class Settings(BaseModel):
+class Settings(UploadLimits):
     model_config = ConfigDict(extra="forbid")
     requests_per_minute: int = Field(ge=1, le=60000)
     max_concurrent: int = Field(ge=1, le=512)
@@ -49,7 +49,7 @@ class Settings(BaseModel):
 
     def apply(self):
         for group in (g_config.server, g_config.storage, g_config.gemini):
-            for k in type(self).model_fields:
+            for k in self.model_fields_set:
                 if hasattr(group, k):
                     setattr(group, k, getattr(self, k))
 

@@ -59,7 +59,13 @@ from app.server.middleware import (
     get_temp_dir,
     verify_api_key,
 )
-from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore, access
+from app.services import (
+    GeminiClientPool,
+    GeminiClientWrapper,
+    LMDBConversationStore,
+    access,
+    uploads,
+)
 from app.services.client import process_conversation
 from app.services.lmdb import cid_of
 from app.utils import g_config
@@ -298,17 +304,19 @@ def _content_item(
     Raises `ValueError` for a reference this wrapper cannot resolve, or a media part whose source
     is missing or ambiguous: dropping either silently would change what the model sees.
     """
-    if getattr(part, "file_id", None):
-        raise ValueError("file_id inputs are not supported; use file_url or inline Base64 data")
     if isinstance(part, ResponseInputImage):
-        if not part.image_url:
-            raise ValueError("input_image must contain image_url")
-        return AppContentItem(type="image_url", url=part.image_url)
+        if bool(part.image_url) == bool(part.file_id):
+            raise ValueError("input_image must contain image_url or file_id, never both")
+        return AppContentItem(type="image_url", url=part.image_url, file_id=part.file_id)
     if isinstance(part, ResponseInputFile):
-        if (part.file_url is None) == (part.file_data is None):
-            raise ValueError("input_file must contain exactly one of file_url or file_data")
+        if sum(map(bool, (part.file_url, part.file_data, part.file_id))) != 1:
+            raise ValueError("input_file requires exactly one of file_url, file_data or file_id")
         return AppContentItem(
-            type="file", url=part.file_url, file_data=part.file_data, filename=part.filename
+            type="file",
+            url=part.file_url,
+            file_data=part.file_data,
+            filename=part.filename,
+            file_id=part.file_id,
         )
     if isinstance(part, ResponseInputText | ResponseOutputText) and (part.text or not drop_empty):
         return AppContentItem(type="text", text=part.text or "")
@@ -662,6 +670,8 @@ async def _send(
             "3. Execute the instructions or answer the questions found *inside* that file immediately.\n"
         )
 
+    if len(files) > g_config.server.upload_max_files:
+        raise HTTPException(413, "Too many attachments, including the long prompt")
     send = session.send_message_stream if stream else session.send_message
     generator = send(
         text,
@@ -714,6 +724,12 @@ async def _send_request(
     pool = GeminiClientPool()
     if scope := access.current.get():
         scope.model = resolved_model
+    # Check access even when session reuse would skip sending an earlier turn.
+    for message in history:
+        if isinstance(message.content, list):
+            for item in message.content:
+                if item.file_id is not None:
+                    await asyncio.to_thread(uploads.lookup, item.file_id)
     system_prompt, without_system = _extract_leading_system_prompt(history)
     if not without_system:
         system_prompt = None  # a request that is only a system prompt keeps it as its message
@@ -753,6 +769,8 @@ async def _send_request(
             ) from e
     try:
         m_input, files = await process_conversation(to_send, tmp_dir)
+    except HTTPException:
+        raise
     except ValueError as e:  # an attachment that is refused, or whose data is not valid
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     except Exception as e:
@@ -835,7 +853,12 @@ async def create_chat_completion(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     extra_instr = [structured_requirement.instruction] if structured_requirement else None
 
-    app_messages = convert_to_app_messages(request.messages)
+    try:
+        app_messages = convert_to_app_messages(request.messages)
+    except ValueError as exc:
+        raise HTTPException(
+            400, "Invalid content. Provide one file_id, file_data or file_url per file"
+        ) from exc
     msgs = _prepare_messages_for_model(
         app_messages,
         request.tools,

@@ -12,6 +12,7 @@ from loguru import logger
 
 from .server import admin
 from .server.chat import router as chat_router
+from .server.files import router as files_router
 from .server.gemini import router as gemini_router
 from .server.health import router as health_router
 from .server.media import cleanup_expired_media
@@ -22,7 +23,7 @@ from .server.middleware import (
     RequestBodyLimitMiddleware,
     add_exception_handlers,
 )
-from .services import GeminiClientPool, LMDBConversationStore, accounts, control
+from .services import GeminiClientPool, LMDBConversationStore, accounts, control, uploads
 from .utils import g_config
 from .utils.config import ChatMode, GeminiGemPolicyMode
 
@@ -66,6 +67,10 @@ async def _run_retention_cleanup(wakeup: asyncio.Event | None = None) -> None:
     )
 
     while True:
+        try:
+            await asyncio.to_thread(uploads.cleanup)
+        except Exception:
+            logger.error("Could not clean up expired uploads")
         try:
             _, to_delete = await asyncio.to_thread(store.cleanup_expired)
             for client_id, cid in to_delete:
@@ -160,6 +165,7 @@ def create_app() -> FastAPI:
     app.include_router(admin.router)
     app.include_router(health_router, tags=["Health"])
     app.include_router(chat_router, tags=["Chat"])
+    app.include_router(files_router, tags=["Files"])
     app.include_router(media_router, tags=["Media"])
     app.include_router(gemini_router, tags=["Gemini"])
 

@@ -43,8 +43,6 @@ from app.models import (
 )
 from app.utils import g_config
 
-MAX_REMOTE_FETCH_BYTES = 20 * 1024 * 1024
-
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
 TOOL_WRAP_HINT = (
@@ -582,16 +580,15 @@ async def save_url_to_tempfile(url: str, tempdir: Path | None = None) -> Path:
             tmp.write(data)
             return Path(tmp.name)
 
-    from app.services import access
+    from app.services import access, uploads
 
     scope = access.current.get()
-    if scope:
-        scope.attachments += 1
-        if scope.attachments > 10:
-            raise ValueError("Too many remote attachments")
     pins = await asyncio.to_thread(reject_unsafe_url, url)
     url_suffix = Path(urlparse(url).path).suffix or ".bin"
     downloaded = 0
+    prefix = bytearray()
+    next_space_check = 1024**2
+    total_limit = g_config.server.upload_total_mb * uploads.MB
     temp_path: Path | None = None
 
     try:
@@ -599,14 +596,18 @@ async def save_url_to_tempfile(url: str, tempdir: Path | None = None) -> Path:
             temp_path = Path(tmp.name)
 
             def receive_chunk(chunk: bytes) -> int:
-                nonlocal downloaded
+                nonlocal downloaded, next_space_check
                 downloaded += len(chunk)
-                if scope:
-                    scope.fetched += len(chunk)
-                    if scope.fetched > 40 * 1024 * 1024:
-                        raise ValueError("Remote attachment budget exhausted")
-                if downloaded > MAX_REMOTE_FETCH_BYTES:
-                    raise ValueError(f"Remote fetch exceeded {MAX_REMOTE_FETCH_BYTES} bytes")
+                if len(prefix) < 256:
+                    prefix.extend(chunk[: 256 - len(prefix)])
+                limit = uploads.byte_limit(uploads.video_header(bytes(prefix)))
+                if downloaded > limit:
+                    raise ValueError(f"Remote fetch exceeded {limit} bytes")
+                if scope and scope.fetched + downloaded > total_limit:
+                    raise ValueError("Remote attachment budget exhausted")
+                if downloaded >= next_space_check:
+                    uploads.require_space(Path(tmp.name).parent, 32 * uploads.MB)
+                    next_space_check = downloaded + 32 * uploads.MB
                 return tmp.write(chunk)
 
             async with requests.AsyncSession(
@@ -625,10 +626,10 @@ async def save_url_to_tempfile(url: str, tempdir: Path | None = None) -> Path:
 
             suffix = (
                 mimetypes.guess_extension(content_type.split(";")[0].strip())
-                if content_type
+                if content_type and not content_type.startswith("application/octet-stream")
                 else None
             )
-    except Exception:
+    except BaseException:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
         raise
@@ -864,10 +865,20 @@ def convert_to_app_messages(messages: list[ChatCompletionMessage]) -> list[AppMe
                     app_content.append(AppContentItem(type="image_url", url=url))
                 elif item.type == "file":
                     file_dict = getattr(item, "file", None)
-                    filename = file_dict.get("filename") if file_dict else None
-                    file_data = file_dict.get("file_data") if file_dict else None
+                    if (
+                        not file_dict
+                        or sum(bool(file_dict.get(k)) for k in ("file_id", "file_data", "file_url"))
+                        != 1
+                    ):
+                        raise ValueError("Expected one source per file")
                     app_content.append(
-                        AppContentItem(type="file", filename=filename, file_data=file_data)
+                        AppContentItem(
+                            type="file",
+                            filename=file_dict.get("filename"),
+                            file_data=file_dict.get("file_data"),
+                            file_id=file_dict.get("file_id"),
+                            url=file_dict.get("file_url"),
+                        )
                     )
                 elif item.type == "input_audio":
                     audio_dict = getattr(item, "input_audio", None)

@@ -201,6 +201,48 @@
               </div>
             </article>
             <article>
+              <h2>附件上传</h2>
+              <p>
+                独立文件接口 <code>/v1/files</code> 每次上传一个文件。对话可通过
+                file_id 引用多个文件，也可使用公网直链。
+              </p>
+              <div class="fields">
+                <label
+                  >普通文件上限（MB）<input
+                    name="upload_file_mb"
+                    type="number"
+                    min="1"
+                    max="100"
+                    required
+                /></label>
+                <label
+                  >视频上限（MB）<input
+                    name="upload_video_mb"
+                    type="number"
+                    min="1"
+                    max="2000"
+                    required
+                /></label>
+                <label
+                  >每次对话附件数<input
+                    name="upload_max_files"
+                    type="number"
+                    min="1"
+                    max="10"
+                    required
+                /></label>
+                <label
+                  >每次附件总量（MB）<input
+                    name="upload_total_mb"
+                    type="number"
+                    min="1"
+                    max="20000"
+                    required
+                /></label>
+              </div>
+              <p id="upload-info"></p>
+            </article>
+            <article>
               <h2>数据保留</h2>
               <div class="fields">
                 <label

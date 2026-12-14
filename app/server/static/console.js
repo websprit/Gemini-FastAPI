@@ -194,6 +194,16 @@ function fill() {
 }
 function render() {
   const { accounts, models, keys, traffic, settings, storage } = state;
+  $("upload-info").textContent =
+    "独立上传的文件按调用密钥隔离，保留 " +
+    state.upload_ttl_hours +
+    " 小时。文件库总容量 " +
+    state.upload_store_bytes / 1e9 +
+    " GB。JSON 请求体上限为 " +
+    (state.json_body_bytes
+      ? state.json_body_bytes / 1048576 + " MiB"
+      : "无限制") +
+    "，其中包含 Base64 编码开销。";
   $("stats").replaceChildren(
     stat(
       "在线账号",

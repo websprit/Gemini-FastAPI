@@ -763,7 +763,7 @@ def _input_message(*parts) -> ResponseInputMessage:
         ([_input_message({"type": "input_image", "image_url": "https://x/y.png"})], None),
         ([_input_message({"type": "input_file", "file_url": "https://x/a.pdf"})], None),
         ([_input_message({"type": "input_file", "file_data": "aGk="})], None),
-        ([_input_message({"type": "input_file", "file_id": "file-1"})], "file_id inputs"),
+        ([_input_message({"type": "input_file", "file_id": "file-1"})], None),
         ([_input_message({"type": "input_image"})], "input_image must contain image_url"),
         (
             [
@@ -771,11 +771,11 @@ def _input_message(*parts) -> ResponseInputMessage:
                     {"type": "input_file", "file_url": "https://x/a.pdf", "file_data": "aGk="}
                 )
             ],
-            "exactly one of file_url or file_data",
+            "exactly one of file_url, file_data or file_id",
         ),
         (
             [_input_message({"type": "input_file", "filename": "a.pdf"})],
-            "exactly one of file_url or file_data",
+            "exactly one of file_url, file_data or file_id",
         ),
     ],
 )
@@ -792,7 +792,7 @@ def test_responses_input_refuses_only_unusable_content(items, expected):
     [
         ("done", None),
         ([{"type": "input_text", "text": "done"}], None),
-        ([{"type": "input_file", "file_id": "file-1"}], "file_id inputs"),
+        ([{"type": "input_file", "file_id": "file-1"}], None),
     ],
 )
 def test_tool_result_parts_are_validated_too(output, expected):
